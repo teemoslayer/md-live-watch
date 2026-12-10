@@ -1,0 +1,495 @@
+/* md-live-watch 前端：实时渲染 + 改动高亮 + 代码块复制 */
+'use strict';
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = encodeURIComponent;
+
+const OPT_KEY = 'mdw:opt';
+const opt = Object.assign({ autoJump: false, autoSwitch: false, lineNo: true, showDel: true, wide: false, theme: 'light', side: true }, JSON.parse(localStorage.getItem(OPT_KEY) || '{}'));
+const saveOpt = () => localStorage.setItem(OPT_KEY, JSON.stringify(opt));
+
+const S = {
+  session: '', path: null, versions: [], latest: 0, showV: 0, follow: true, baseSel: 'ack',
+  mode: 'preview', cache: new Map(), shown: null /* {path, text} 上次渲染的内容 */,
+  changes: [], cur: -1, files: [], loading: null, again: false,
+};
+let codeStore = [];
+const oldRawStore = new Map();
+
+// ---------- 工具 ----------
+async function api(p) {
+  const r = await fetch(p, { cache: 'no-store' });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+const ackKey = p => `mdw:ack:${S.session}:${p.toLowerCase()}`;
+const getAck = p => { const v = sessionStorage.getItem(ackKey(p)); return v == null ? null : Number(v); };
+const setAck = (p, v) => sessionStorage.setItem(ackKey(p), String(v));
+const hhmmss = t => new Date(t).toTimeString().slice(0, 8);
+function ago(t) {
+  const s = (Date.now() - t) / 1000;
+  if (s < 60) return '刚刚'; if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时前'; return new Date(t).toLocaleDateString();
+}
+function toast(msg, ms = 2200) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('on');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('on'), ms);
+}
+
+// ---------- Markdown & 代码块 ----------
+function splitHtmlLines(html) {
+  const lines = []; const stack = []; let cur = '';
+  const re = /(<span[^>]*>)|(<\/span>)|(\n)|([^<\n]+|<)/g; let m;
+  while ((m = re.exec(html))) {
+    if (m[1]) { stack.push(m[1]); cur += m[1]; }
+    else if (m[2]) { stack.pop(); cur += m[2]; }
+    else if (m[3]) { cur += '</span>'.repeat(stack.length); lines.push(cur); cur = stack.join(''); }
+    else cur += m[4];
+  }
+  lines.push(cur);
+  return lines;
+}
+
+function highlight(text, lang) {
+  try {
+    if (lang && hljs.getLanguage(lang)) return { html: hljs.highlight(text, { language: lang, ignoreIllegals: true }).value, lang };
+    if (!lang && text.length < 20000) { const r = hljs.highlightAuto(text); return { html: r.value, lang: r.language || 'text' }; }
+  } catch { }
+  return { html: esc(text), lang: lang || 'text' };
+}
+
+function renderCode(text, info, oldText) {
+  text = text || '';
+  const lang = (info || '').trim().split(/\s+/)[0].toLowerCase();
+  const id = codeStore.push(text) - 1;
+  if (lang === 'mermaid') {
+    return `<div class="code mm"><div class="code-h"><span class="lang">mermaid</span><span class="sp"></span>
+      <button class="cbtn" data-src="${id}">源码</button><button class="cbtn copy" data-copy="${id}">复制</button></div>
+      <pre class="mermaid">${esc(text)}</pre><pre class="mm-src" hidden>${esc(text)}</pre></div>`;
+  }
+  const hl = highlight(text, lang);
+  const hlLines = splitHtmlLines(hl.html);
+  const rows = []; let addN = 0, delN = 0;
+  if (oldText != null) {
+    const nl = s => s.endsWith('\n') ? s : s + '\n';
+    let n = 0;
+    for (const p of Diff.diffLines(nl(oldText), nl(text))) {
+      const ls = p.value.replace(/\n$/, '').split('\n');
+      if (p.removed) { delN += ls.length; if (opt.showDel) ls.forEach(l => rows.push(`<span class="ln del"><span class="no">−</span><span class="tx">${esc(l) || ' '}</span></span>`)); continue; }
+      for (let k = 0; k < ls.length; k++) {
+        if (p.added) addN++;
+        rows.push(`<span class="ln${p.added ? ' add' : ''}"><span class="no">${n + 1}</span><span class="tx">${hlLines[n] ?? ''}${hlLines[n] ? '' : ' '}</span></span>`);
+        n++;
+      }
+    }
+  } else {
+    hlLines.forEach((h, i) => rows.push(`<span class="ln"><span class="no">${i + 1}</span><span class="tx">${h || ' '}</span></span>`));
+  }
+  const lineCount = text.split('\n').length;
+  const stat = oldText != null && (addN || delN) ? `<span class="cadd">+${addN}</span><span class="cdel">−${delN}</span>` : '';
+  return `<div class="code${opt.lineNo ? '' : ' nono'}"><div class="code-h"><span class="lang">${esc(hl.lang)}</span><span class="cnt">${lineCount} 行</span>${stat}<span class="sp"></span>
+    <button class="cbtn fold">折叠</button><button class="cbtn copy" data-copy="${id}">复制</button></div>
+    <pre class="hljs"><code>${rows.join('')}</code></pre></div>`;
+}
+
+marked.use({ gfm: true, renderer: { code(code, info) { return renderCode(typeof code === 'object' ? code.text : code, typeof code === 'object' ? code.lang : info, null); } } });
+
+function lex(md) {
+  const toks = marked.lexer(md || '');
+  const links = toks.links || {};
+  const list = toks.filter(t => t.type !== 'space');
+  list.links = links;
+  return list;
+}
+const tkey = t => (t.raw || '').replace(/\s+$/, '');
+
+function parseOne(tok, links) { const a = [tok]; a.links = links; return marked.parser(a); }
+
+function diffTokens(ot, nt) {
+  const out = [];
+  const parts = Diff.diffArrays(ot.map(tkey), nt.map(tkey));
+  let oi = 0, ni = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p.added && !p.removed) { for (let c = 0; c < p.count; c++) out.push({ s: 'same', tok: nt[ni], ni: ni++, oi: oi++ }); }
+    else if (p.removed) {
+      const rem = ot.slice(oi, oi + p.count); oi += p.count;
+      const nx = parts[i + 1];
+      if (nx && nx.added) {
+        const add = nt.slice(ni, ni + nx.count);
+        const m = Math.min(rem.length, add.length);
+        add.forEach((t, j) => out.push(j < m ? { s: 'mod', tok: t, old: rem[j], ni: ni + j } : { s: 'add', tok: t, ni: ni + j }));
+        if (rem.length > m) out.push({ s: 'del', toks: rem.slice(m) });
+        ni += nx.count; i++;
+      } else out.push({ s: 'del', toks: rem });
+    } else { for (let c = 0; c < p.count; c++) out.push({ s: 'add', tok: nt[ni], ni: ni++ }); }
+  }
+  return out;
+}
+
+// 上次显示 -> 本次显示 的映射（用于保持滚动位置 & 标出"刚刚到达"的改动）
+function mapPrev(prevText, nt) {
+  const pt = lex(prevText);
+  const parts = Diff.diffArrays(pt.map(tkey), nt.map(tkey));
+  const map = new Map(); const fresh = new Set(); let oi = 0, ni = 0;
+  for (const p of parts) {
+    if (!p.added && !p.removed) { for (let c = 0; c < p.count; c++) map.set(oi++, ni++); }
+    else if (p.removed) { for (let c = 0; c < p.count; c++) map.set(oi++, ni); }
+    else { for (let c = 0; c < p.count; c++) fresh.add(ni++); }
+  }
+  return { map, fresh };
+}
+
+// ---------- 渲染：预览模式 ----------
+function renderPreview(baseText, showText) {
+  codeStore = []; oldRawStore.clear();
+  const nt = lex(showText), ot = lex(baseText);
+  const blocks = diffTokens(ot, nt);
+  let prev = null;
+  if (S.shown && S.shown.path === S.path && S.shown.text !== showText) prev = mapPrev(S.shown.text, nt);
+  const anchor = captureAnchor();
+  const html = [];
+  for (const b of blocks) {
+    if (b.s === 'del') {
+      const inner = b.toks.map(t => t.type === 'code' ? renderCode(t.text, t.lang, null) : parseOne(t, ot.links)).join('');
+      html.push(`<div class="blk s-del chg"><div class="badge del">删除了 ${b.toks.length} 块 <button class="mini tdel">展开</button></div><div class="delbody" hidden>${inner}</div></div>`);
+      continue;
+    }
+    const t = b.tok;
+    const inner = t.type === 'code' ? renderCode(t.text, t.lang, b.s === 'mod' && b.old.type === 'code' ? b.old.text : null) : parseOne(t, nt.links);
+    let badge = '';
+    if (b.s === 'add') badge = '<div class="badge add">新增</div>';
+    if (b.s === 'mod') { oldRawStore.set(b.ni, b.old.raw); badge = `<div class="badge mod">已更新 <button class="mini peek" data-i="${b.ni}">看改了啥</button></div>`; }
+    const fresh = prev && prev.fresh.has(b.ni) ? ' fresh' : '';
+    html.push(`<div class="blk s-${b.s}${b.s !== 'same' ? ' chg' : ''}${fresh}" data-i="${b.ni}">${badge}${inner}</div>`);
+  }
+  const doc = $('#doc');
+  doc.className = 'md' + (opt.wide ? ' wide' : '');
+  doc.innerHTML = html.join('') || '<p class="empty">（空文件）</p>';
+  runMermaid();
+  buildToc();
+  S.changes = $$('#doc .chg');
+  const freshEls = $$('#doc .fresh');
+  if (opt.autoJump && freshEls.length) { freshEls[0].scrollIntoView({ block: 'center' }); S.cur = S.changes.indexOf(freshEls[0]); }
+  else restoreAnchor(anchor, prev);
+  const c = { add: $$('#doc .s-add').length, mod: $$('#doc .s-mod').length, del: $$('#doc .s-del').length };
+  return { n: S.changes.length, text: S.changes.length ? `${S.changes.length} 处改动 · +${c.add} ~${c.mod} −${c.del}` : '无改动', fresh: freshEls.length };
+}
+
+function captureAnchor() {
+  const main = $('#main'); const top = main.getBoundingClientRect().top;
+  for (const el of $$('#doc .blk[data-i]')) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > top + 4) return { i: Number(el.dataset.i), off: r.top - top, st: main.scrollTop };
+  }
+  return { i: null, st: main.scrollTop };
+}
+function restoreAnchor(a, prev) {
+  const main = $('#main');
+  if (a.i == null || !prev) { main.scrollTop = a.st; return; }
+  const ni = prev.map.has(a.i) ? prev.map.get(a.i) : a.i;
+  const el = $(`#doc .blk[data-i="${ni}"]`) || $(`#doc .blk[data-i="${ni - 1}"]`);
+  if (!el) { main.scrollTop = a.st; return; }
+  main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top - a.off;
+}
+
+function runMermaid() {
+  const nodes = $$('#doc pre.mermaid');
+  if (!nodes.length) return;
+  if (!window.mermaid) { setTimeout(runMermaid, 300); return; }
+  try {
+    mermaid.initialize({ startOnLoad: false, theme: opt.theme === 'dark' ? 'dark' : 'default', securityLevel: 'loose' });
+    mermaid.run({ nodes }).catch(() => { });
+  } catch { }
+}
+
+// ---------- 渲染：红绿 Diff 模式 ----------
+function renderDiff(baseText, showText) {
+  const parts = Diff.diffLines(baseText.endsWith('\n') ? baseText : baseText + '\n', showText.endsWith('\n') ? showText : showText + '\n');
+  const rows = []; let o = 1, n = 1, hunks = 0, add = 0, del = 0;
+  parts.forEach((p, idx) => {
+    const ls = p.value.replace(/\n$/, '').split('\n');
+    if (p.added || p.removed) {
+      const first = !(parts[idx - 1] && (parts[idx - 1].added || parts[idx - 1].removed));
+      ls.forEach((l, k) => {
+        const cls = p.added ? 'add' : 'del';
+        rows.push(`<tr class="${cls}${first && k === 0 ? ' chg' : ''}"><td class="no">${p.removed ? o : ''}</td><td class="no">${p.added ? n : ''}</td><td class="sg">${p.added ? '+' : '−'}</td><td class="tx">${esc(l) || ' '}</td></tr>`);
+        if (p.added) { n++; add++; } else { o++; del++; }
+      });
+      if (first) hunks++;
+      return;
+    }
+    const ctx = 3; const L = ls.length;
+    const isFirst = idx === 0, isLast = idx === parts.length - 1;
+    const keepHead = isFirst ? 0 : ctx, keepTail = isLast ? 0 : ctx;
+    const row = (l) => `<tr><td class="no">${o++}</td><td class="no">${n++}</td><td class="sg"></td><td class="tx">${esc(l) || ' '}</td></tr>`;
+    if (L <= keepHead + keepTail + 2) { ls.forEach(l => rows.push(row(l))); return; }
+    ls.slice(0, keepHead).forEach(l => rows.push(row(l)));
+    const hidden = ls.slice(keepHead, L - keepTail);
+    const hiddenRows = hidden.map(row).join('');
+    rows.push(`<tr class="fold-row"><td colspan="4"><button class="mini unfold">⋯ 展开 ${hidden.length} 行未改动</button><template>${hiddenRows}</template></td></tr>`);
+    ls.slice(L - keepTail).forEach(l => rows.push(row(l)));
+  });
+  const doc = $('#doc');
+  doc.className = 'diffview' + (opt.wide ? ' wide' : '');
+  doc.innerHTML = hunks ? `<table class="dt">${rows.join('')}</table>` : '<p class="empty">两个版本内容一致</p>';
+  $('#toc').innerHTML = '<div class="muted">Diff 模式下无大纲</div>';
+  S.changes = $$('#doc tr.chg');
+  return { n: hunks, text: hunks ? `${hunks} 处改动 · +${add} −${del} 行` : '无改动', fresh: 0 };
+}
+
+// ---------- 大纲 ----------
+function buildToc() {
+  const hs = $$('#doc h1, #doc h2, #doc h3, #doc h4');
+  const toc = $('#toc');
+  if (!hs.length) { toc.innerHTML = '<div class="muted">没有标题</div>'; return; }
+  toc.innerHTML = hs.map((h, i) => {
+    h.id = 'h-' + i;
+    const changed = h.closest('.chg') ? ' changed' : '';
+    return `<a href="#h-${i}" class="l${h.tagName[1]}${changed}" data-h="${i}">${esc(h.textContent)}</a>`;
+  }).join('');
+  spy();
+}
+function spy() {
+  const top = $('#main').getBoundingClientRect().top + 60;
+  let act = null;
+  for (const h of $$('#doc h1, #doc h2, #doc h3, #doc h4')) { if (h.getBoundingClientRect().top <= top) act = h.id; else break; }
+  $$('#toc a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + act));
+}
+
+// ---------- 文件列表 ----------
+async function refreshFiles() {
+  try {
+    const st = await api('/api/state');
+    S.files = st.files;
+    const box = $('#files');
+    const tg = st.targets.length ? `<div class="muted small">监视中：${st.targets.map(t => esc(t)).join('<br>')}</div>` : '';
+    box.innerHTML = tg + (S.files.map(f => {
+      const ack = getAck(f.path);
+      const unseen = ack != null ? f.v > ack : f.v > 1;
+      return `<a class="file${f.path === S.path ? ' on' : ''}" data-path="${esc(f.path)}" title="${esc(f.path)}">
+        <span class="fn">${unseen ? '<i class="nb"></i>' : ''}${esc(f.name)}</span><span class="fm">${esc(ago(f.mtime))} · v${f.v} · ${esc(shortDir(f.dir))}</span></a>`;
+    }).join('') || '<div class="muted">还没有文件</div>');
+    const n = S.files.filter(f => f.path !== S.path && (getAck(f.path) != null ? f.v > getAck(f.path) : f.v > 1)).length;
+    $('#filesBadge').textContent = n ? n : '';
+  } catch { }
+}
+const shortDir = d => { const p = d.split(/[\\/]/); return p.length > 3 ? '…\\' + p.slice(-2).join('\\') : d; };
+
+// ---------- 主流程 ----------
+async function getText(p, v) {
+  const k = p.toLowerCase() + '@' + v;
+  if (S.cache.has(k)) return S.cache.get(k);
+  const j = await api(`/api/file?path=${enc(p)}&v=${v}`);
+  S.cache.set(p.toLowerCase() + '@' + j.v, j.content);
+  return j.content;
+}
+
+function resolveBase() {
+  if (S.baseSel === 'prev') return Math.max(1, S.showV - 1);
+  if (S.baseSel === 'ack') return Math.min(getAck(S.path) ?? S.showV, S.showV);
+  return Math.min(Number(S.baseSel), S.showV);
+}
+
+async function load() {
+  if (!S.path) return welcome();
+  if (S.loading) { S.again = true; return S.loading; }
+  S.loading = (async () => {
+    try {
+      const meta = await api(`/api/file?path=${enc(S.path)}`);
+      S.path = meta.path; S.versions = meta.versions; S.latest = meta.latest;
+      S.cache.set(meta.path.toLowerCase() + '@' + meta.v, meta.content);
+      if (getAck(S.path) == null) setAck(S.path, meta.latest);
+      S.showV = S.follow ? meta.latest : Math.min(S.showV || meta.latest, meta.latest);
+      if (!S.versions.some(x => x.v === S.showV)) S.showV = meta.latest;
+      const showText = await getText(S.path, S.showV);
+      let baseV = resolveBase();
+      if (!S.versions.some(x => x.v === baseV)) baseV = S.versions[0].v;
+      const baseText = await getText(S.path, baseV);
+      fillSelects(baseV);
+      const r = S.mode === 'diff' ? renderDiff(baseText, showText) : renderPreview(baseText, showText);
+      S.shown = { path: S.path, text: showText };
+      $('#chgCount').textContent = r.text;
+      $('#chgCount').classList.toggle('has', r.n > 0);
+      $('#fname').textContent = meta.name + (meta.missing ? '（文件已被删除）' : '');
+      $('#fpath').textContent = meta.path;
+      document.title = (r.n ? `● ${r.n} · ` : '') + meta.name;
+      if (S.cur >= S.changes.length) S.cur = -1;
+      refreshFiles();
+      return r;
+    } catch (e) {
+      $('#doc').innerHTML = `<p class="err">打开失败：${esc(e.message)}</p>`;
+    } finally {
+      S.loading = null;
+      if (S.again) { S.again = false; load(); }
+    }
+  })();
+  return S.loading;
+}
+
+function fillSelects(baseV) {
+  const vs = [...S.versions].reverse();
+  $('#selShow').innerHTML = vs.map(x => `<option value="${x.v}"${x.v === S.showV ? ' selected' : ''}>v${x.v}${x.v === S.latest ? ' 最新' : ''} · ${hhmmss(x.time)}${x.v > 1 ? ` (+${x.added} −${x.removed})` : ''}</option>`).join('');
+  const ack = getAck(S.path);
+  $('#selBase').innerHTML =
+    `<option value="ack"${S.baseSel === 'ack' ? ' selected' : ''}>上次已阅 v${Math.min(ack, S.showV)}</option>` +
+    `<option value="prev"${S.baseSel === 'prev' ? ' selected' : ''}>上一版 v${Math.max(1, S.showV - 1)}</option>` +
+    S.versions.filter(x => x.v <= S.showV).map(x => `<option value="${x.v}"${String(S.baseSel) === String(x.v) ? ' selected' : ''}>v${x.v} · ${hhmmss(x.time)}</option>`).join('');
+}
+
+function openFile(p) {
+  if (!p) return;
+  S.path = p; S.follow = true; S.baseSel = 'ack'; S.shown = null; S.cur = -1;
+  history.replaceState(null, '', '?path=' + enc(p));
+  $('#main').scrollTop = 0;
+  load();
+}
+
+async function openPath(p) {
+  try {
+    const r = await api(`/api/open?path=${enc(p)}`);
+    if (r.file) openFile(r.file); else toast('该目录下还没有 .md 文件，已开始监视');
+    refreshFiles();
+  } catch (e) { toast('打开失败：' + e.message, 4000); }
+}
+
+function welcome() {
+  $('#doc').className = 'md';
+  $('#doc').innerHTML = `<div class="welcome"><h1>MD 实时监视器</h1>
+  <p>在左上角输入框粘贴一个 <code>.md</code> 文件或文件夹路径回车即可开始监视。</p>
+  <ul><li>右键 .md 文件 / 文件夹 →「用 MD 实时监视器打开」</li><li>或把文件拖到桌面的「MD 实时监视器」图标上</li></ul>
+  <p>Agent 每次保存文件，这里会自动刷新，并高亮自你上次点「已阅」以来改过的地方。</p>
+  <p class="muted">快捷键：J/K 下一处/上一处改动 · A 已阅 · D 切换 Diff · B 侧边栏</p></div>`;
+}
+
+function go(step) {
+  if (!S.changes.length) return toast('没有改动');
+  S.cur = (S.cur + step + S.changes.length) % S.changes.length;
+  const el = S.changes[S.cur];
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.classList.remove('pulse'); void el.offsetWidth; el.classList.add('pulse');
+  $('#chgCount').textContent = $('#chgCount').textContent.replace(/^(\d+\/)?/, `${S.cur + 1}/`);
+}
+
+function ack() {
+  if (!S.path) return;
+  setAck(S.path, S.showV); S.baseSel = 'ack'; S.shown = null; load(); toast('已标记为已阅');
+}
+
+// ---------- SSE ----------
+function connect() {
+  const es = new EventSource('/api/events');
+  es.onopen = () => $('#dot').className = 'dot ok';
+  es.onerror = () => $('#dot').className = 'dot bad';
+  es.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'hello') {
+      if (S.session && m.session !== S.session) { location.reload(); return; }
+      S.session = m.session; init2();
+    } else if (m.type === 'change' || m.type === 'new') {
+      if (S.path && m.path.toLowerCase() === S.path.toLowerCase()) {
+        load().then(r => toast(`v${m.v} 已更新 · +${m.added || 0} −${m.removed || 0} 行` + (r && r.fresh ? ` · ${r.fresh} 块新变化` : '')));
+      } else {
+        refreshFiles();
+        if (opt.autoSwitch || !S.path) openFile(m.path);
+        else toast(`${m.path.split(/[\\/]/).pop()} 有更新（在「文件」里查看）`);
+      }
+    } else if (m.type === 'open') {
+      if (m.path) openFile(m.path);
+      document.title = '▶ ' + document.title;
+    } else if (m.type === 'files') refreshFiles();
+  };
+}
+
+let inited = false;
+async function init2() {
+  if (inited) return; inited = true;
+  const q = new URLSearchParams(location.search).get('path');
+  if (q) return openPath(q);
+  await refreshFiles();
+  const first = S.files.find(f => f.explicit) || S.files[0];
+  if (first) openFile(first.path); else welcome();
+}
+
+// ---------- 事件绑定 ----------
+function applyOpt() {
+  document.documentElement.dataset.theme = opt.theme;
+  $('#hl-light').disabled = opt.theme === 'dark';
+  $('#hl-dark').disabled = opt.theme !== 'dark';
+  document.body.classList.toggle('noside', !opt.side);
+  $$('#menu [data-opt]').forEach(i => i.checked = !!opt[i.dataset.opt]);
+}
+
+$('#btnSide').onclick = () => { opt.side = !opt.side; saveOpt(); applyOpt(); };
+$('#btnTheme').onclick = () => { opt.theme = opt.theme === 'dark' ? 'light' : 'dark'; saveOpt(); applyOpt(); S.shown = null; load(); };
+$('#btnPrev').onclick = () => go(-1);
+$('#btnNext').onclick = () => go(1);
+$('#btnAck').onclick = ack;
+$('#btnMode').onclick = () => { S.mode = S.mode === 'diff' ? 'preview' : 'diff'; $('#btnMode').textContent = S.mode === 'diff' ? '预览' : 'Diff'; S.shown = null; S.cur = -1; load(); };
+$('#selShow').onchange = e => { const v = Number(e.target.value); S.follow = v === S.latest; S.showV = v; S.shown = null; load(); };
+$('#selBase').onchange = e => { S.baseSel = e.target.value; S.shown = null; load(); };
+$('#btnMore').onclick = e => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
+document.addEventListener('click', e => { if (!e.target.closest('#menu')) $('#menu').hidden = true; });
+$('#menu').addEventListener('change', e => { const k = e.target.dataset.opt; if (!k) return; opt[k] = e.target.checked; saveOpt(); S.shown = null; load(); });
+$('#menu').addEventListener('click', async e => {
+  const a = e.target.dataset.act; if (!a) return;
+  if (a === 'reveal' && S.path) api('/api/reveal?path=' + enc(S.path));
+  if (a === 'vscode' && S.path) api('/api/vscode?path=' + enc(S.path));
+  if (a === 'copyAll' && S.path) { await navigator.clipboard.writeText(await getText(S.path, S.showV)); toast('已复制全文'); }
+  if (a === 'quit' && confirm('退出后台服务？（版本历史会清空）')) { await api('/api/quit').catch(() => { }); document.body.innerHTML = '<p style="padding:40px">服务已退出，可以关闭此窗口。</p>'; }
+  $('#menu').hidden = true;
+});
+$('#pathInput').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.value.trim()) { openPath(e.target.value.trim().replace(/^"|"$/g, '')); e.target.value = ''; } });
+$$('.tabs button').forEach(b => b.onclick = () => {
+  $$('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  $('#toc').hidden = b.dataset.tab !== 'toc'; $('#files').hidden = b.dataset.tab !== 'files';
+  if (b.dataset.tab === 'files') refreshFiles();
+});
+$('#files').addEventListener('click', e => { const a = e.target.closest('.file'); if (a) openFile(a.dataset.path); });
+$('#toc').addEventListener('click', e => {
+  const a = e.target.closest('a'); if (!a) return; e.preventDefault();
+  const h = document.getElementById(a.getAttribute('href').slice(1)); if (h) h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+$('#main').addEventListener('scroll', () => { cancelAnimationFrame(spy._r); spy._r = requestAnimationFrame(spy); });
+
+$('#doc').addEventListener('click', async e => {
+  const t = e.target;
+  if (t.classList.contains('copy')) {
+    const txt = codeStore[Number(t.dataset.copy)] ?? '';
+    try { await navigator.clipboard.writeText(txt); } catch { const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+    t.textContent = '已复制 ✓'; t.classList.add('done'); setTimeout(() => { t.textContent = '复制'; t.classList.remove('done'); }, 1500);
+  } else if (t.classList.contains('fold')) {
+    const c = t.closest('.code'); c.classList.toggle('folded'); t.textContent = c.classList.contains('folded') ? '展开' : '折叠';
+  } else if (t.dataset.src != null) {
+    const c = t.closest('.code'); const s = c.querySelector('.mm-src'); s.hidden = !s.hidden;
+  } else if (t.classList.contains('tdel')) {
+    const b = t.closest('.blk').querySelector('.delbody'); b.hidden = !b.hidden; t.textContent = b.hidden ? '展开' : '收起';
+  } else if (t.classList.contains('peek')) {
+    const blk = t.closest('.blk'); let box = blk.querySelector('.wdiff');
+    if (box) { box.remove(); t.textContent = '看改了啥'; return; }
+    const oldRaw = oldRawStore.get(Number(t.dataset.i)) || '';
+    const newTok = lex(await getText(S.path, S.showV))[Number(t.dataset.i)];
+    const newRaw = newTok ? newTok.raw : '';
+    const parts = Diff.diffWordsWithSpace(oldRaw, newRaw);
+    box = document.createElement('pre'); box.className = 'wdiff';
+    box.innerHTML = parts.map(p => p.added ? `<ins>${esc(p.value)}</ins>` : p.removed ? `<del>${esc(p.value)}</del>` : esc(p.value)).join('');
+    t.closest('.badge').after(box); t.textContent = '收起对比';
+  } else if (t.classList.contains('unfold')) {
+    const tr = t.closest('tr'); tr.insertAdjacentHTML('afterend', t.nextElementSibling.innerHTML); tr.remove();
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input,select,textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'j' || k === 'n') go(1);
+  else if (k === 'k' || k === 'p') go(-1);
+  else if (k === 'a') ack();
+  else if (k === 'd') $('#btnMode').click();
+  else if (k === 'b') $('#btnSide').click();
+});
+
+applyOpt();
+connect();

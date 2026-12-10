@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MD 实时监视器</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="vendor/github.min.css" id="hl-light">
+<link rel="stylesheet" href="vendor/github-dark.min.css" id="hl-dark" disabled>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="bar">
+  <button id="btnSide" class="ib" title="侧边栏 (B)">☰</button>
+  <span id="dot" class="dot" title="连接状态"></span>
+  <div class="title">
+    <div id="fname">MD 实时监视器</div>
+    <div id="fpath"></div>
+  </div>
+  <div class="grp">
+    <label>查看 <select id="selShow"></select></label>
+    <label>对比 <select id="selBase"></select></label>
+  </div>
+  <div class="grp chg">
+    <span id="chgCount" class="pill">无改动</span>
+    <button id="btnPrev" class="ib" title="上一处改动 (K)">↑</button>
+    <button id="btnNext" class="ib" title="下一处改动 (J)">↓</button>
+    <button id="btnAck" title="把当前版本标记为已阅，清除高亮 (A)">✓ 已阅</button>
+  </div>
+  <div class="grp">
+    <button id="btnMode" title="切换 预览 / 红绿Diff (D)">Diff</button>
+    <button id="btnTheme" class="ib" title="深色/浅色">◐</button>
+    <button id="btnMore" class="ib" title="更多">⋯</button>
+  </div>
+  <div id="menu" hidden>
+    <label><input type="checkbox" data-opt="autoJump"> 有新改动时自动跳过去</label>
+    <label><input type="checkbox" data-opt="autoSwitch"> 自动切换到最新被改的文件</label>
+    <label><input type="checkbox" data-opt="lineNo"> 代码块显示行号</label>
+    <label><input type="checkbox" data-opt="showDel"> 代码块里显示被删的行</label>
+    <label><input type="checkbox" data-opt="wide"> 宽版正文</label>
+    <hr>
+    <button data-act="reveal">在资源管理器中显示</button>
+    <button data-act="vscode">用 VS Code 打开</button>
+    <button data-act="copyAll">复制全文 Markdown</button>
+    <hr>
+    <button data-act="quit" class="danger">退出后台服务</button>
+  </div>
+</header>
+
+<aside id="side">
+  <div class="open">
+    <input id="pathInput" placeholder="粘贴 .md 文件或文件夹路径，回车打开">
+  </div>
+  <div class="tabs">
+    <button data-tab="toc" class="on">大纲</button>
+    <button data-tab="files">文件 <span id="filesBadge"></span></button>
+  </div>
+  <nav id="toc" class="pane"></nav>
+  <div id="files" class="pane" hidden></div>
+</aside>
+
+<main id="main">
+  <article id="doc"></article>
+</main>
+<div id="toast"></div>
+
+<script src="vendor/marked.min.js"></script>
+<script src="vendor/highlight.min.js"></script>
+<script src="vendor/diff.min.js"></script>
+<script src="vendor/mermaid.min.js" defer></script>
+<script src="app.js"></script>
+</body>
+</html>
