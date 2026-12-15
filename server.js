@@ -265,6 +265,31 @@ function handle(req, res) {
       case '/api/resolve': {
         return sendJSON(res, 200, parseHrefTarget(q.get('base'), q.get('href')));
       }
+      case '/api/resolveBatch': {
+        let body = '';
+        req.on('data', c => { body += c; if (body.length > 512 * 1024) req.destroy(); });
+        req.on('end', () => {
+          try {
+            const { base, hrefs } = JSON.parse(body || '{}');
+            const list = Array.isArray(hrefs) ? hrefs.slice(0, 250) : [];
+            const results = [];
+            let added = false;
+            for (const href of list) {
+              const r = parseHrefTarget(base, href);
+              if (r.kind === 'viewable') {
+                const existed = files.has(key(r.path));
+                try { track(r.path, true); if (!existed) added = true; } catch { }
+              }
+              results.push({ href, ...r });
+            }
+            if (added) broadcast({ type: 'files' });
+            sendJSON(res, 200, { results, files: fileList() });
+          } catch (err) {
+            sendJSON(res, 400, { error: String(err.message || err) });
+          }
+        });
+        return;
+      }
       case '/api/openExternal': {
         const p = norm(q.get('path'));
         if (!fs.existsSync(p)) return sendJSON(res, 404, { error: '文件不存在' });

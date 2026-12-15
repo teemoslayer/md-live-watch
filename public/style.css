@@ -26,7 +26,13 @@ select { background: var(--bg2); border: 1px solid var(--bd); border-radius: 6px
 #bar { grid-area: bar; display: flex; align-items: center; gap: 12px; padding: 7px 12px; border-bottom: 1px solid var(--bd); background: var(--bg2); position: relative; flex-wrap: wrap; }
 #bar .title { flex: 1; min-width: 160px; overflow: hidden; }
 #fname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#fpath { font-size: 11px; color: var(--mut); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+#fpath { font-size: 11px; color: var(--mut); display: flex; align-items: center; flex-wrap: wrap; gap: 2px 3px; line-height: 1.4; }
+.crumb { background: none; border: none; padding: 0 3px; border-radius: 4px; font-size: 11px; color: var(--mut); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumb:hover:not(:disabled) { background: var(--bg3); color: var(--acc); }
+.crumb.doc { color: var(--acc); font-weight: 500; }
+.crumb.sec { color: var(--mod); }
+.crumb.cur { color: var(--fg); font-weight: 600; cursor: default; }
+.crumb-sep { opacity: .45; user-select: none; flex-shrink: 0; }
 .grp { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--mut); }
 .grp label { display: flex; align-items: center; gap: 4px; }
 .ib { padding: 3px 8px; }
@@ -58,12 +64,23 @@ select { background: var(--bg2); border: 1px solid var(--bd); border-radius: 6px
 #toc a.on { color: var(--acc); background: var(--bg3); border-left-color: var(--acc); }
 #toc a.l1 { font-weight: 600; } #toc a.l3 { padding-left: 22px; } #toc a.l4 { padding-left: 34px; font-size: 12px; }
 #toc a.changed::after { content: "●"; color: var(--mod); margin-left: 6px; font-size: 10px; }
-.file { display: block; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.file { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 12.5px; text-decoration: none; color: inherit; }
 .file:hover { background: var(--bg3); }
-.file.on { background: var(--bg3); outline: 1px solid var(--bd); }
-.file .fn { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.file .fm { display: block; font-size: 11px; color: var(--mut); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nb { display: inline-block; width: 7px; height: 7px; background: var(--del); border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.file.on { background: var(--bg3); outline: 1px solid var(--acc); color: var(--acc); font-weight: 600; }
+.file .fn { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.file .fm { flex: none; font-size: 10.5px; color: var(--mut); }
+.file .fchk { flex: none; font-size: 11px; color: var(--add); font-weight: 700; }
+.ftree { user-select: none; }
+.fdir-h { display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 6px; cursor: pointer; font-size: 12px; color: var(--fg); font-weight: 600; }
+.fdir-h:hover { background: var(--bg3); }
+.fdir-h .arr { display: inline-block; width: 12px; text-align: center; font-size: 10px; color: var(--mut); transition: transform .15s; }
+.fdir.closed > .fdir-h .arr { transform: rotate(-90deg); }
+.fdir-h .dname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fdir-h .dcnt { font-size: 10.5px; color: var(--mut); font-weight: 400; flex: none; }
+.fdir-c { padding-left: 12px; margin-left: 8px; border-left: 1px solid var(--bd); }
+.fdir.closed > .fdir-c { display: none; }
+.tree-hdr { font-size: 11px; color: var(--mut); padding: 6px 8px 4px; display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--bd); margin-top: 6px; }
+.nb { display: inline-block; width: 7px; height: 7px; background: var(--del); border-radius: 50%; margin-right: 4px; vertical-align: middle; flex: none; }
 .muted { color: var(--mut); padding: 8px; font-size: 13px; }
 .small { font-size: 11px; word-break: break-all; }
 

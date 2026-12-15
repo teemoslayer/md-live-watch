@@ -12,7 +12,8 @@ const saveOpt = () => localStorage.setItem(OPT_KEY, JSON.stringify(opt));
 const S = {
   session: '', path: null, isMd: true, ext: '.md', versions: [], latest: 0, showV: 0, follow: true, baseSel: 'ack',
   mode: 'preview', cache: new Map(), shown: null /* {path, text} 上次渲染的内容 */,
-  changes: [], cur: -1, files: [], loading: null, again: false, navBack: [], pendingNav: null,
+  changes: [], cur: -1, files: [], loading: null, again: false,
+  navBack: [], trail: [], pendingNav: null, dirState: new Map(), discovered: new Set(),
 };
 let codeStore = [];
 const oldRawStore = new Map();
@@ -27,6 +28,16 @@ async function api(p) {
 const ackKey = p => `mdw:ack:${S.session}:${p.toLowerCase()}`;
 const getAck = p => { const v = sessionStorage.getItem(ackKey(p)); return v == null ? null : Number(v); };
 const setAck = (p, v) => sessionStorage.setItem(ackKey(p), String(v));
+const visKey = () => `mdw:vis:${S.session}`;
+function getVisitedSet() {
+  try { return new Set(JSON.parse(sessionStorage.getItem(visKey()) || '[]')); } catch { return new Set(); }
+}
+function markVisited(p) {
+  if (!p || !S.session) return;
+  const s = getVisitedSet(); s.add(p.toLowerCase());
+  try { sessionStorage.setItem(visKey(), JSON.stringify([...s])); } catch { }
+}
+const isVisited = p => p && getVisitedSet().has(p.toLowerCase());
 const hhmmss = t => new Date(t).toTimeString().slice(0, 8);
 function ago(t) {
   const s = (Date.now() - t) / 1000;
@@ -171,6 +182,7 @@ function renderPreview(baseText, showText) {
   fixLinksAndAssets();
   runMermaid();
   buildToc();
+  discoverLinkedFiles();
   S.changes = $$('#doc .chg');
   const freshEls = $$('#doc .fresh');
   if (opt.autoJump && freshEls.length && !S.pendingNav) { freshEls[0].scrollIntoView({ block: 'center' }); S.cur = S.changes.indexOf(freshEls[0]); }
@@ -187,7 +199,7 @@ function renderCodeFile(meta, baseText, showText) {
   const doc = $('#doc');
   doc.className = 'md' + (opt.wide ? ' wide' : '');
   doc.innerHTML = renderCode(showText, lang, oldT);
-  $('#toc').innerHTML = '<div class="muted">代码文件无大纲</div>';
+  renderCodeSidebar();
   S.changes = $$('#doc .ln.add, #doc .ln.del');
   const addN = $$('#doc .ln.add').length, delN = $$('#doc .ln.del').length;
   return { n: S.changes.length, text: S.changes.length ? `${S.changes.length} 行改动 · +${addN} −${delN}` : '无改动', fresh: 0 };
@@ -371,24 +383,196 @@ function scrollToNav(nav) {
 
 function decodeSafe(s) { try { return decodeURIComponent(s); } catch { return s; } }
 
-// ---------- 文件列表 ----------
+// ---------- 文件层级树 & 面包屑 ----------
+const pathSegs = p => String(p || '').split(/[\\/]+/).filter(Boolean);
+const dirOf = p => { const s = pathSegs(p); s.pop(); return s.length === 1 && /^[a-zA-Z]:$/.test(s[0]) ? s[0] + '\\' : s.join('\\'); };
+const joinSegs = segs => (segs.length === 1 && /^[a-zA-Z]:$/.test(segs[0])) ? segs[0] + '\\' : segs.join('\\');
+
+function findLinkSection(linkEl) {
+  const blk = linkEl.closest('.blk');
+  if (!blk) return null;
+  const hs = $$('#doc h1, #doc h2, #doc h3, #doc h4');
+  let found = null;
+  for (const h of hs) {
+    if (h.compareDocumentPosition(blk) & Node.DOCUMENT_POSITION_FOLLOWING || h.closest('.blk') === blk) found = h;
+    else break;
+  }
+  return found ? { section: found.textContent.trim(), sectionHash: '#' + found.id } : null;
+}
+
+function renderBreadcrumbs() {
+  const fp = $('#fpath');
+  if (!S.path) { fp.innerHTML = ''; return; }
+  const parts = [];
+  if (S.trail.length > 0) {
+    S.trail.forEach((t, i) => {
+      parts.push(`<button class="crumb doc" data-trail="${i}" title="${esc(t.path)}">📄 ${esc(t.name)}</button>`);
+      if (t.section) {
+        parts.push(`<span class="crumb-sep">›</span><button class="crumb sec" data-trail-sec="${i}" title="返回该章节：${esc(t.section)}">${esc(t.section)}</button>`);
+      }
+      parts.push('<span class="crumb-sep">›</span>');
+    });
+    const baseDir = dirOf(S.trail[S.trail.length - 1].path);
+    const lowPath = S.path.toLowerCase(), lowBase = baseDir.toLowerCase();
+    if (lowPath.startsWith(lowBase + '\\') || lowPath.startsWith(lowBase + '/')) {
+      const rel = S.path.slice(baseDir.length + 1).split(/[\\/]+/).filter(Boolean);
+      let curDir = baseDir;
+      for (let i = 0; i < rel.length - 1; i++) {
+        curDir += '\\' + rel[i];
+        parts.push(`<button class="crumb dir" data-dir="${esc(curDir)}" title="${esc(curDir)}">📁 ${esc(rel[i])}</button><span class="crumb-sep">›</span>`);
+      }
+      parts.push(`<span class="crumb cur" title="${esc(S.path)}">${esc(rel[rel.length - 1])}</span>`);
+    } else {
+      const segs = pathSegs(S.path);
+      if (segs.length >= 2) {
+        const pd = joinSegs(segs.slice(0, -1));
+        parts.push(`<button class="crumb dir" data-dir="${esc(pd)}" title="${esc(pd)}">📁 ${esc(segs[segs.length - 2])}</button><span class="crumb-sep">›</span>`);
+      }
+      parts.push(`<span class="crumb cur" title="${esc(S.path)}">${esc(segs[segs.length - 1] || S.path)}</span>`);
+    }
+  } else {
+    const segs = pathSegs(S.path);
+    for (let i = 0; i < segs.length - 1; i++) {
+      const d = joinSegs(segs.slice(0, i + 1));
+      parts.push(`<button class="crumb dir" data-dir="${esc(d)}" title="打开目录：${esc(d)}">${esc(segs[i])}</button><span class="crumb-sep">›</span>`);
+    }
+    parts.push(`<span class="crumb cur" title="${esc(S.path)}">${esc(segs[segs.length - 1] || S.path)}</span>`);
+  }
+  fp.innerHTML = parts.join('');
+  fp.scrollLeft = fp.scrollWidth;
+}
+
+function buildFileTree(entries) {
+  if (!entries.length) return null;
+  const dirLists = entries.map(e => pathSegs(e.path).slice(0, -1));
+  let prefixLen = dirLists[0].length;
+  for (let i = 1; i < dirLists.length; i++) {
+    let j = 0;
+    while (j < prefixLen && j < dirLists[i].length && dirLists[0][j].toLowerCase() === dirLists[i][j].toLowerCase()) j++;
+    prefixLen = j;
+  }
+  if (prefixLen > 0 && dirLists.every(d => d.length === prefixLen)) prefixLen--;
+  const rootDir = joinSegs(dirLists[0].slice(0, prefixLen));
+  const root = { name: rootDir || '工作区', dirPath: rootDir, dirs: new Map(), items: [] };
+  for (const e of entries) {
+    const segs = pathSegs(e.path);
+    let node = root;
+    let curPath = rootDir;
+    for (let i = prefixLen; i < segs.length - 1; i++) {
+      curPath = curPath ? (curPath.endsWith('\\') ? curPath + segs[i] : curPath + '\\' + segs[i]) : segs[i];
+      const k = segs[i].toLowerCase();
+      if (!node.dirs.has(k)) node.dirs.set(k, { name: segs[i], dirPath: curPath, dirs: new Map(), items: [] });
+      node = node.dirs.get(k);
+    }
+    node.items.push(e);
+  }
+  return root;
+}
+
+function countTree(node) {
+  let total = node.items.length, visited = 0;
+  for (const f of node.items) if (isVisited(f.path)) visited++;
+  for (const d of node.dirs.values()) { const c = countTree(d); total += c.total; visited += c.visited; }
+  return { total, visited };
+}
+
+function renderTreeNode(node, depth) {
+  const html = [];
+  const filesSorted = [...node.items].sort((a, b) => {
+    const am = /\.md$/i.test(a.name) ? 0 : 1, bm = /\.md$/i.test(b.name) ? 0 : 1;
+    return am !== bm ? am - bm : a.name.localeCompare(b.name, 'zh-CN');
+  });
+  for (const f of filesSorted) {
+    const active = S.path && f.path.toLowerCase() === S.path.toLowerCase();
+    const vis = isVisited(f.path);
+    const ack = getAck(f.path);
+    const unseen = ack != null ? f.v > ack : f.v > 1;
+    const icon = unseen ? '<i class="nb"></i>' : (vis ? '<span class="fchk">✓</span>' : '');
+    const ver = f.v > 1 ? `v${f.v}` : '';
+    html.push(`<a class="file${active ? ' on' : ''}" data-path="${esc(f.path)}" title="${esc(f.path)}">
+      ${icon}<span class="fn">${esc(f.name)}</span>${ver ? `<span class="fm">${ver}</span>` : ''}</a>`);
+  }
+  const dirsSorted = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  for (const d of dirsSorted) {
+    const c = countTree(d);
+    const key = d.dirPath.toLowerCase();
+    const hasActive = S.path && (S.path.toLowerCase().startsWith(key + '\\') || S.path.toLowerCase().startsWith(key + '/'));
+    const st = S.dirState.get(key);
+    const open = st ? st === 'open' : (hasActive || (depth === 0 && dirsSorted.length <= 4));
+    html.push(`<div class="fdir${open ? '' : ' closed'}" data-dir="${esc(key)}">
+      <div class="fdir-h" title="${esc(d.dirPath)}"><span class="arr">▾</span><span class="dname">📁 ${esc(d.name)}</span><span class="dcnt">${c.visited}/${c.total}</span></div>
+      <div class="fdir-c">${renderTreeNode(d, depth + 1)}</div>
+    </div>`);
+  }
+  return html.join('');
+}
+
+function renderFileTreeHtml(entries, headerText) {
+  const root = buildFileTree(entries);
+  if (!root) return '<div class="muted">还没有文件</div>';
+  const c = countTree(root);
+  const label = headerText || pathSegs(root.dirPath).pop() || root.name;
+  return `<div class="tree-hdr"><span title="${esc(root.dirPath)}">📂 ${esc(label)}</span><span>已看 ${c.visited}/${c.total}</span></div>` +
+    `<div class="ftree">${renderTreeNode(root, 0)}</div>`;
+}
+
+function getSchemeFiles() {
+  if (!S.files.length) return [];
+  const rootFile = S.trail.length ? S.trail[0].path : S.path;
+  if (!rootFile) return S.files;
+  const baseDir = dirOf(rootFile).toLowerCase();
+  const sub = S.files.filter(f => f.path.toLowerCase().startsWith(baseDir + '\\') || f.path.toLowerCase().startsWith(baseDir + '/'));
+  return sub.length >= 2 ? sub : S.files;
+}
+
+function renderCodeSidebar() {
+  const list = getSchemeFiles();
+  if (!list.length) { $('#toc').innerHTML = '<div class="muted">代码文件无大纲</div>'; return; }
+  const rootName = S.trail.length ? S.trail[0].name : '相关文件';
+  $('#toc').innerHTML = renderFileTreeHtml(list, rootName);
+}
+
+async function discoverLinkedFiles() {
+  if (!S.path || !S.isMd) return;
+  const key = S.path.toLowerCase() + '@' + S.showV;
+  if (S.discovered.has(key)) return;
+  S.discovered.add(key);
+  const hrefs = [...new Set($$('#doc a[href]')
+    .map(a => (a.getAttribute('href') || '').trim())
+    .filter(h => h && !h.startsWith('#') && !/^(https?:|mailto:|tel:|javascript:)/i.test(h)))];
+  if (!hrefs.length) return;
+  try {
+    const r = await fetch('/api/resolveBatch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base: S.path, hrefs }),
+    });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j.files) {
+      S.files = j.files;
+      renderFilesPane();
+      if (!S.isMd) renderCodeSidebar();
+    }
+  } catch { }
+}
+
+function renderFilesPane(targets) {
+  const box = $('#files');
+  const tg = targets && targets.length ? `<div class="muted small">监视中：${targets.map(t => esc(t)).join('<br>')}</div>` : '';
+  box.innerHTML = tg + renderFileTreeHtml(S.files, '文件层级');
+  const n = S.files.filter(f => f.path !== S.path && (getAck(f.path) != null ? f.v > getAck(f.path) : f.v > 1)).length;
+  $('#filesBadge').textContent = n ? n : '';
+}
+
 async function refreshFiles() {
   try {
     const st = await api('/api/state');
     S.files = st.files;
-    const box = $('#files');
-    const tg = st.targets.length ? `<div class="muted small">监视中：${st.targets.map(t => esc(t)).join('<br>')}</div>` : '';
-    box.innerHTML = tg + (S.files.map(f => {
-      const ack = getAck(f.path);
-      const unseen = ack != null ? f.v > ack : f.v > 1;
-      return `<a class="file${f.path === S.path ? ' on' : ''}" data-path="${esc(f.path)}" title="${esc(f.path)}">
-        <span class="fn">${unseen ? '<i class="nb"></i>' : ''}${esc(f.name)}</span><span class="fm">${esc(ago(f.mtime))} · v${f.v} · ${esc(shortDir(f.dir))}</span></a>`;
-    }).join('') || '<div class="muted">还没有文件</div>');
-    const n = S.files.filter(f => f.path !== S.path && (getAck(f.path) != null ? f.v > getAck(f.path) : f.v > 1)).length;
-    $('#filesBadge').textContent = n ? n : '';
+    renderFilesPane(st.targets);
+    if (!S.isMd) renderCodeSidebar();
   } catch { }
 }
-const shortDir = d => { const p = d.split(/[\\/]/); return p.length > 3 ? '…\\' + p.slice(-2).join('\\') : d; };
 
 // ---------- 主流程 ----------
 async function getText(p, v) {
@@ -412,6 +596,7 @@ async function load() {
     try {
       const meta = await api(`/api/file?path=${enc(S.path)}`);
       S.path = meta.path; S.isMd = meta.isMd !== false; S.ext = meta.ext || '.md';
+      markVisited(meta.path);
       S.versions = meta.versions; S.latest = meta.latest;
       S.cache.set(meta.path.toLowerCase() + '@' + meta.v, meta.content);
       if (getAck(S.path) == null) setAck(S.path, meta.latest);
@@ -429,7 +614,7 @@ async function load() {
       $('#chgCount').textContent = r.text;
       $('#chgCount').classList.toggle('has', r.n > 0);
       $('#fname').textContent = meta.name + (meta.missing ? '（文件已被删除）' : '');
-      $('#fpath').textContent = meta.path;
+      renderBreadcrumbs();
       document.title = (r.n ? `● ${r.n} · ` : '') + meta.name;
       if (S.cur >= S.changes.length) S.cur = -1;
       refreshFiles();
@@ -474,15 +659,28 @@ function goBack() {
     S.mode = prev.mode;
     $('#btnMode').textContent = S.mode === 'diff' ? '预览' : 'Diff';
   }
-  openFile(prev.path, { push: false, scrollTop: prev.scrollTop });
+  openFile(prev.path, { push: false, scrollTop: prev.scrollTop, setTrail: prev.trail || [] });
 }
 
 function openFile(p, navOpts = {}) {
   if (!p) return;
   if (navOpts.push !== false && S.path && S.path.toLowerCase() !== p.toLowerCase()) {
-    S.navBack.push({ path: S.path, scrollTop: $('#main').scrollTop, mode: S.mode });
+    S.navBack.push({ path: S.path, scrollTop: $('#main').scrollTop, mode: S.mode, trail: S.trail.map(x => ({ ...x })) });
     if (S.navBack.length > 50) S.navBack.shift();
     updateBackBtn();
+  }
+  if (navOpts.setTrail != null) {
+    S.trail = navOpts.setTrail;
+  } else if (navOpts.drill && S.path && S.path.toLowerCase() !== p.toLowerCase()) {
+    S.trail.push({
+      path: S.path,
+      name: S.path.split(/[\\/]/).pop(),
+      section: navOpts.section || '',
+      sectionHash: navOpts.sectionHash || '',
+      scrollTop: $('#main').scrollTop,
+    });
+  } else if (!navOpts.keepTrail) {
+    S.trail = [];
   }
   S.path = p; S.follow = true; S.baseSel = 'ack'; S.shown = null; S.cur = -1;
   S.pendingNav = (navOpts.hash || navOpts.lineStart != null || navOpts.scrollTop != null)
@@ -594,11 +792,41 @@ $$('.tabs button').forEach(b => b.onclick = () => {
   $('#toc').hidden = b.dataset.tab !== 'toc'; $('#files').hidden = b.dataset.tab !== 'files';
   if (b.dataset.tab === 'files') refreshFiles();
 });
-$('#files').addEventListener('click', e => { const a = e.target.closest('.file'); if (a) openFile(a.dataset.path); });
+function handleTreeClick(e, keepTrailIfSub) {
+  const dirH = e.target.closest('.fdir-h');
+  if (dirH) {
+    const dir = dirH.closest('.fdir');
+    const closed = dir.classList.toggle('closed');
+    if (dir.dataset.dir) S.dirState.set(dir.dataset.dir.toLowerCase(), closed ? 'closed' : 'open');
+    return;
+  }
+  const a = e.target.closest('.file');
+  if (a) {
+    const p = a.dataset.path;
+    const isTopDoc = S.trail.length && p.toLowerCase() === S.trail[0].path.toLowerCase();
+    openFile(p, { keepTrail: keepTrailIfSub && !isTopDoc && S.trail.length > 0 });
+  }
+}
+$('#files').addEventListener('click', e => handleTreeClick(e, true));
 $('#toc').addEventListener('click', e => {
-  const a = e.target.closest('a'); if (!a) return; e.preventDefault();
+  if (e.target.closest('.fdir-h') || e.target.closest('.file')) { handleTreeClick(e, true); return; }
+  const a = e.target.closest('a[data-hid]'); if (!a) return; e.preventDefault();
   const h = $(`#doc [data-hid="${a.dataset.hid}"]`);
   if (h) scrollEl(h, 'start');
+});
+$('#fpath').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.trail != null) {
+    const idx = Number(b.dataset.trail), t = S.trail[idx];
+    if (t) openFile(t.path, { scrollTop: t.scrollTop, setTrail: S.trail.slice(0, idx) });
+  } else if (b.dataset.trailSec != null) {
+    const idx = Number(b.dataset.trailSec), t = S.trail[idx];
+    if (t) openFile(t.path, { hash: t.sectionHash, setTrail: S.trail.slice(0, idx) });
+  } else if (b.dataset.dir) {
+    openPath(b.dataset.dir);
+    $$('.tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === 'files'));
+    $('#toc').hidden = true; $('#files').hidden = false;
+  }
 });
 $('#main').addEventListener('scroll', () => { cancelAnimationFrame(spy._r); spy._r = requestAnimationFrame(spy); });
 
@@ -630,7 +858,11 @@ $('#doc').addEventListener('click', async e => {
         if (S.path && r.path.toLowerCase() === S.path.toLowerCase()) {
           scrollToNav({ hash: r.hash, lineStart: r.lineStart, lineEnd: r.lineEnd });
         } else {
-          openFile(r.path, { hash: r.hash, lineStart: r.lineStart, lineEnd: r.lineEnd });
+          const sec = S.isMd ? findLinkSection(link) : null;
+          openFile(r.path, {
+            hash: r.hash, lineStart: r.lineStart, lineEnd: r.lineEnd,
+            drill: true, section: sec?.section || '', sectionHash: sec?.sectionHash || '',
+          });
         }
       } else if (r.kind === 'dir') {
         openPath(r.path);
