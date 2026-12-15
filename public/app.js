@@ -10,9 +10,9 @@ const opt = Object.assign({ autoJump: false, autoSwitch: false, lineNo: true, sh
 const saveOpt = () => localStorage.setItem(OPT_KEY, JSON.stringify(opt));
 
 const S = {
-  session: '', path: null, versions: [], latest: 0, showV: 0, follow: true, baseSel: 'ack',
+  session: '', path: null, isMd: true, ext: '.md', versions: [], latest: 0, showV: 0, follow: true, baseSel: 'ack',
   mode: 'preview', cache: new Map(), shown: null /* {path, text} 上次渲染的内容 */,
-  changes: [], cur: -1, files: [], loading: null, again: false,
+  changes: [], cur: -1, files: [], loading: null, again: false, navBack: [], pendingNav: null,
 };
 let codeStore = [];
 const oldRawStore = new Map();
@@ -168,14 +168,44 @@ function renderPreview(baseText, showText) {
   const doc = $('#doc');
   doc.className = 'md' + (opt.wide ? ' wide' : '');
   doc.innerHTML = html.join('') || '<p class="empty">（空文件）</p>';
+  fixLinksAndAssets();
   runMermaid();
   buildToc();
   S.changes = $$('#doc .chg');
   const freshEls = $$('#doc .fresh');
-  if (opt.autoJump && freshEls.length) { freshEls[0].scrollIntoView({ block: 'center' }); S.cur = S.changes.indexOf(freshEls[0]); }
-  else restoreAnchor(anchor, prev);
+  if (opt.autoJump && freshEls.length && !S.pendingNav) { freshEls[0].scrollIntoView({ block: 'center' }); S.cur = S.changes.indexOf(freshEls[0]); }
+  else if (!S.pendingNav) restoreAnchor(anchor, prev);
   const c = { add: $$('#doc .s-add').length, mod: $$('#doc .s-mod').length, del: $$('#doc .s-del').length };
   return { n: S.changes.length, text: S.changes.length ? `${S.changes.length} 处改动 · +${c.add} ~${c.mod} −${c.del}` : '无改动', fresh: freshEls.length };
+}
+
+function renderCodeFile(meta, baseText, showText) {
+  codeStore = []; oldRawStore.clear();
+  const extMap = { '.diff': 'diff', '.patch': 'diff', '.mjs': 'js', '.cjs': 'js', '.tsx': 'ts', '.jsx': 'js', '.htm': 'html', '.jsp': 'html', '.yml': 'yaml', '.ps1': 'powershell', '.sh': 'bash', '.bat': 'dos', '.cmd': 'dos', '.txt': '' };
+  const lang = extMap[meta.ext] || (meta.ext ? meta.ext.slice(1) : 'text');
+  const oldT = baseText !== showText ? baseText : null;
+  const doc = $('#doc');
+  doc.className = 'md' + (opt.wide ? ' wide' : '');
+  doc.innerHTML = renderCode(showText, lang, oldT);
+  $('#toc').innerHTML = '<div class="muted">代码文件无大纲</div>';
+  S.changes = $$('#doc .ln.add, #doc .ln.del');
+  const addN = $$('#doc .ln.add').length, delN = $$('#doc .ln.del').length;
+  return { n: S.changes.length, text: S.changes.length ? `${S.changes.length} 行改动 · +${addN} −${delN}` : '无改动', fresh: 0 };
+}
+
+function fixLinksAndAssets() {
+  for (const img of $$('#doc img')) {
+    const src = (img.getAttribute('src') || '').trim();
+    if (!src || /^(https?:|data:|blob:|\/api\/)/i.test(src)) continue;
+    img.src = `/api/asset?base=${enc(S.path || '')}&src=${enc(src)}`;
+  }
+  for (const a of $$('#doc a[href]')) {
+    const href = (a.getAttribute('href') || '').trim();
+    if (/^https?:\/\//i.test(href) && !href.startsWith(location.origin + '/')) {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
+  }
 }
 
 function captureAnchor() {
@@ -240,24 +270,106 @@ function renderDiff(baseText, showText) {
   return { n: hunks, text: hunks ? `${hunks} 处改动 · +${add} −${del} 行` : '无改动', fresh: 0 };
 }
 
-// ---------- 大纲 ----------
+// ---------- 锚点与大纲 ----------
+function slugify(s, collapse = false) {
+  let r = String(s || '').trim().toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+    .replace(/\s+/g, '-');
+  if (collapse) r = r.replace(/-+/g, '-').replace(/^-|-$/g, '');
+  return r;
+}
+
 function buildToc() {
-  const hs = $$('#doc h1, #doc h2, #doc h3, #doc h4');
+  const allHs = $$('#doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6');
+  const used = new Set($$('#doc [id]').map(el => el.id).filter(Boolean));
+  allHs.forEach((h, i) => {
+    h.dataset.hid = 'h-' + i;
+    h.dataset.slug = slugify(h.textContent, false);
+    h.dataset.slugc = slugify(h.textContent, true);
+    if (!h.id) {
+      const base = h.dataset.slug || ('h-' + i);
+      let id = base, n = 1;
+      while (used.has(id)) id = `${base}-${n++}`;
+      h.id = id;
+      used.add(id);
+    }
+  });
+  const hs = allHs.filter(h => Number(h.tagName[1]) <= 4);
   const toc = $('#toc');
   if (!hs.length) { toc.innerHTML = '<div class="muted">没有标题</div>'; return; }
-  toc.innerHTML = hs.map((h, i) => {
-    h.id = 'h-' + i;
+  toc.innerHTML = hs.map(h => {
     const changed = h.closest('.chg') ? ' changed' : '';
-    return `<a href="#h-${i}" class="l${h.tagName[1]}${changed}" data-h="${i}">${esc(h.textContent)}</a>`;
+    return `<a href="#${esc(h.id)}" class="l${h.tagName[1]}${changed}" data-hid="${h.dataset.hid}">${esc(h.textContent)}</a>`;
   }).join('');
   spy();
 }
+
 function spy() {
   const top = $('#main').getBoundingClientRect().top + 60;
   let act = null;
-  for (const h of $$('#doc h1, #doc h2, #doc h3, #doc h4')) { if (h.getBoundingClientRect().top <= top) act = h.id; else break; }
-  $$('#toc a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + act));
+  for (const h of $$('#doc h1, #doc h2, #doc h3, #doc h4')) {
+    if (h.getBoundingClientRect().top <= top) act = h.dataset.hid; else break;
+  }
+  $$('#toc a').forEach(a => a.classList.toggle('on', a.dataset.hid === act));
 }
+
+function scrollEl(el, block = 'start') {
+  const main = $('#main');
+  const mr = main.getBoundingClientRect(), er = el.getBoundingClientRect();
+  const y = block === 'center'
+    ? main.scrollTop + (er.top - mr.top) - mr.height / 2 + er.height / 2
+    : main.scrollTop + (er.top - mr.top) - 16;
+  main.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
+  el.classList.remove('pulse'); void el.offsetWidth; el.classList.add('pulse');
+}
+
+function findAnchorTarget(rawHash) {
+  let raw = String(rawHash || '').replace(/^#/, '');
+  if (!raw) return null;
+  let dec = raw;
+  try { dec = decodeURIComponent(raw); } catch { }
+  for (const cand of [dec, raw]) {
+    const byId = document.getElementById(cand);
+    if (byId && $('#doc').contains(byId)) return byId;
+    for (const el of $$('#doc [id], #doc a[name]')) {
+      if (el.id === cand || el.getAttribute('name') === cand) return el;
+    }
+  }
+  const q1 = slugify(dec, false), q2 = slugify(dec, true), qLow = dec.trim().toLowerCase();
+  const hs = $$('#doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6');
+  return hs.find(h => h.dataset.slug === q1 || h.dataset.slugc === q2 || h.id.toLowerCase() === qLow)
+    || hs.find(h => q2 && (h.dataset.slugc === q2 || slugify(h.textContent.replace(/^[\d一二三四五六七八九十]+[、.．)\s]+/, ''), true) === q2))
+    || hs.find(h => qLow.length >= 3 && h.textContent.toLowerCase().includes(qLow));
+}
+
+function scrollToNav(nav) {
+  if (!nav) return;
+  if (nav.lineStart != null) {
+    $$('#doc .ln.focus').forEach(el => el.classList.remove('focus'));
+    let first = null;
+    const end = nav.lineEnd ?? nav.lineStart;
+    for (const ln of $$('#doc .ln')) {
+      const no = Number(ln.querySelector('.no')?.textContent);
+      if (no >= nav.lineStart && no <= end) {
+        ln.classList.add('focus');
+        if (!first) first = ln;
+      }
+    }
+    if (first) scrollEl(first, 'center');
+    else toast(`未找到第 ${nav.lineStart} 行`);
+    return;
+  }
+  if (nav.hash) {
+    if (nav.hash === '#') { $('#main').scrollTo({ top: 0, behavior: 'smooth' }); return; }
+    const target = findAnchorTarget(nav.hash);
+    if (target) scrollEl(target, 'start');
+    else toast('未找到页内锚点：' + decodeSafe(nav.hash));
+    return;
+  }
+  if (nav.scrollTop != null) $('#main').scrollTop = nav.scrollTop;
+}
+
+function decodeSafe(s) { try { return decodeURIComponent(s); } catch { return s; } }
 
 // ---------- 文件列表 ----------
 async function refreshFiles() {
@@ -299,7 +411,8 @@ async function load() {
   S.loading = (async () => {
     try {
       const meta = await api(`/api/file?path=${enc(S.path)}`);
-      S.path = meta.path; S.versions = meta.versions; S.latest = meta.latest;
+      S.path = meta.path; S.isMd = meta.isMd !== false; S.ext = meta.ext || '.md';
+      S.versions = meta.versions; S.latest = meta.latest;
       S.cache.set(meta.path.toLowerCase() + '@' + meta.v, meta.content);
       if (getAck(S.path) == null) setAck(S.path, meta.latest);
       S.showV = S.follow ? meta.latest : Math.min(S.showV || meta.latest, meta.latest);
@@ -309,7 +422,9 @@ async function load() {
       if (!S.versions.some(x => x.v === baseV)) baseV = S.versions[0].v;
       const baseText = await getText(S.path, baseV);
       fillSelects(baseV);
-      const r = S.mode === 'diff' ? renderDiff(baseText, showText) : renderPreview(baseText, showText);
+      const r = S.mode === 'diff'
+        ? renderDiff(baseText, showText)
+        : (S.isMd ? renderPreview(baseText, showText) : renderCodeFile(meta, baseText, showText));
       S.shown = { path: S.path, text: showText };
       $('#chgCount').textContent = r.text;
       $('#chgCount').classList.toggle('has', r.n > 0);
@@ -318,6 +433,11 @@ async function load() {
       document.title = (r.n ? `● ${r.n} · ` : '') + meta.name;
       if (S.cur >= S.changes.length) S.cur = -1;
       refreshFiles();
+      if (S.pendingNav) {
+        const nav = S.pendingNav;
+        S.pendingNav = null;
+        scrollToNav(nav);
+      }
       return r;
     } catch (e) {
       $('#doc').innerHTML = `<p class="err">打开失败：${esc(e.message)}</p>`;
@@ -339,9 +459,35 @@ function fillSelects(baseV) {
     S.versions.filter(x => x.v <= S.showV).map(x => `<option value="${x.v}"${String(S.baseSel) === String(x.v) ? ' selected' : ''}>v${x.v} · ${hhmmss(x.time)}</option>`).join('');
 }
 
-function openFile(p) {
+function updateBackBtn() {
+  const b = $('#btnBack');
+  const prev = S.navBack[S.navBack.length - 1];
+  b.disabled = !prev;
+  b.title = prev ? `返回：${prev.path.split(/[\\/]/).pop()} (Alt+←)` : '返回上一文档 (Alt+←)';
+}
+
+function goBack() {
+  const prev = S.navBack.pop();
+  updateBackBtn();
+  if (!prev) return;
+  if (prev.mode && prev.mode !== S.mode) {
+    S.mode = prev.mode;
+    $('#btnMode').textContent = S.mode === 'diff' ? '预览' : 'Diff';
+  }
+  openFile(prev.path, { push: false, scrollTop: prev.scrollTop });
+}
+
+function openFile(p, navOpts = {}) {
   if (!p) return;
+  if (navOpts.push !== false && S.path && S.path.toLowerCase() !== p.toLowerCase()) {
+    S.navBack.push({ path: S.path, scrollTop: $('#main').scrollTop, mode: S.mode });
+    if (S.navBack.length > 50) S.navBack.shift();
+    updateBackBtn();
+  }
   S.path = p; S.follow = true; S.baseSel = 'ack'; S.shown = null; S.cur = -1;
+  S.pendingNav = (navOpts.hash || navOpts.lineStart != null || navOpts.scrollTop != null)
+    ? { hash: navOpts.hash, lineStart: navOpts.lineStart, lineEnd: navOpts.lineEnd, scrollTop: navOpts.scrollTop }
+    : null;
   history.replaceState(null, '', '?path=' + enc(p));
   $('#main').scrollTop = 0;
   load();
@@ -423,6 +569,7 @@ function applyOpt() {
 }
 
 $('#btnSide').onclick = () => { opt.side = !opt.side; saveOpt(); applyOpt(); };
+$('#btnBack').onclick = goBack;
 $('#btnTheme').onclick = () => { opt.theme = opt.theme === 'dark' ? 'light' : 'dark'; saveOpt(); applyOpt(); S.shown = null; load(); };
 $('#btnPrev').onclick = () => go(-1);
 $('#btnNext').onclick = () => go(1);
@@ -450,12 +597,56 @@ $$('.tabs button').forEach(b => b.onclick = () => {
 $('#files').addEventListener('click', e => { const a = e.target.closest('.file'); if (a) openFile(a.dataset.path); });
 $('#toc').addEventListener('click', e => {
   const a = e.target.closest('a'); if (!a) return; e.preventDefault();
-  const h = document.getElementById(a.getAttribute('href').slice(1)); if (h) h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const h = $(`#doc [data-hid="${a.dataset.hid}"]`);
+  if (h) scrollEl(h, 'start');
 });
 $('#main').addEventListener('scroll', () => { cancelAnimationFrame(spy._r); spy._r = requestAnimationFrame(spy); });
 
 $('#doc').addEventListener('click', async e => {
   const t = e.target;
+  const link = t.closest('a[href]');
+  if (link && !t.closest('button')) {
+    const href = (link.getAttribute('href') || '').trim();
+    if (!href || /^javascript:/i.test(href)) { e.preventDefault(); return; }
+    if (/^(mailto:|tel:)/i.test(href)) return;
+    if (href.startsWith('#')) { e.preventDefault(); scrollToNav({ hash: href }); return; }
+    if (/^https?:\/\//i.test(href)) {
+      if (href.startsWith(location.origin + '/')) {
+        const u = new URL(href);
+        const qp = u.searchParams.get('path');
+        e.preventDefault();
+        if (qp) openFile(qp, { hash: u.hash });
+        else if (u.hash) scrollToNav({ hash: u.hash });
+        return;
+      }
+      e.preventDefault();
+      window.open(href, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    e.preventDefault();
+    try {
+      const r = await api(`/api/resolve?base=${enc(S.path || '')}&href=${enc(href)}`);
+      if (r.kind === 'viewable') {
+        if (S.path && r.path.toLowerCase() === S.path.toLowerCase()) {
+          scrollToNav({ hash: r.hash, lineStart: r.lineStart, lineEnd: r.lineEnd });
+        } else {
+          openFile(r.path, { hash: r.hash, lineStart: r.lineStart, lineEnd: r.lineEnd });
+        }
+      } else if (r.kind === 'dir') {
+        openPath(r.path);
+        $$('.tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === 'files'));
+        $('#toc').hidden = true; $('#files').hidden = false;
+      } else if (r.kind === 'external') {
+        await api(`/api/openExternal?path=${enc(r.path)}`);
+        toast('已用系统默认程序打开：' + r.path.split(/[\\/]/).pop());
+      } else {
+        toast('找不到链接目标：' + r.path, 3500);
+      }
+    } catch (err) {
+      toast('跳转失败：' + err.message, 3500);
+    }
+    return;
+  }
   if (t.classList.contains('copy')) {
     const txt = codeStore[Number(t.dataset.copy)] ?? '';
     try { await navigator.clipboard.writeText(txt); } catch { const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
@@ -482,6 +673,7 @@ $('#doc').addEventListener('click', async e => {
 });
 
 document.addEventListener('keydown', e => {
+  if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); goBack(); return; }
   if (e.target.matches('input,select,textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === 'j' || k === 'n') go(1);

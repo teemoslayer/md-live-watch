@@ -18,7 +18,8 @@ body.noside { grid-template-columns: 0 1fr; }
 body.noside #side { display: none; }
 button, select, input { font: inherit; color: inherit; }
 button { cursor: pointer; background: var(--bg2); border: 1px solid var(--bd); border-radius: 6px; padding: 3px 10px; font-size: 13px; }
-button:hover { border-color: var(--acc); color: var(--acc); }
+button:hover:not(:disabled) { border-color: var(--acc); color: var(--acc); }
+button:disabled { opacity: .4; cursor: default; }
 select { background: var(--bg2); border: 1px solid var(--bd); border-radius: 6px; padding: 3px 4px; font-size: 13px; max-width: 230px; }
 
 /* 顶栏 */
@@ -125,6 +126,8 @@ select { background: var(--bg2); border: 1px solid var(--bd); border-radius: 6px
 .ln.del { background: var(--del-ln); box-shadow: inset 3px 0 0 var(--del); user-select: none; }
 .ln.del .tx { text-decoration: line-through; opacity: .7; }
 .ln.del .no { color: var(--del); opacity: 1; }
+.ln.focus { background: var(--mod-bg); box-shadow: inset 3px 0 0 var(--mod); }
+.ln.focus .no { color: var(--mod); opacity: 1; font-weight: 600; }
 .code.folded pre { display: none; }
 .code.mm pre.mermaid { background: var(--bg) !important; padding: 12px; text-align: center; }
 .mm-src { white-space: pre-wrap; padding: 8px 12px !important; font: 12px Consolas, monospace; }

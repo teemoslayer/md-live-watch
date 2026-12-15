@@ -14,8 +14,10 @@ const { spawn } = require('child_process');
 const ROOT = __dirname;
 const PUB = path.join(ROOT, 'public');
 const PORT_FILE = path.join(ROOT, '.port');
-const BASE_PORT = 7788;
-const EXTS = new Set(['.md', '.markdown', '.mdx', '.txt']);
+const BASE_PORT = Number(process.env.MDW_PORT) || 7788;
+const MD_EXTS = new Set(['.md', '.markdown', '.mdx']);
+const VIEW_EXTS = new Set([...MD_EXTS, '.txt', '.diff', '.patch', '.java', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.sql', '.json', '.xml', '.html', '.htm', '.jsp', '.css', '.scss', '.less', '.py', '.sh', '.bat', '.cmd', '.ps1', '.yml', '.yaml', '.properties', '.ini', '.conf', '.log', '.csv', '.vue', '.go', '.rs', '.c', '.cpp', '.h', '.hpp', '.groovy', '.kt', '.gradle', '.ftl', '.vm']);
+const SCAN_EXTS = new Set([...MD_EXTS, '.txt']);
 const SKIP_DIRS = new Set(['node_modules', '.git', '.obsidian', '.idea', '.vscode', 'target', 'dist', 'build', '.trash', '__pycache__']);
 const MAX_VERSIONS = 100;
 const MAX_DIR_FILES = 800;
@@ -34,7 +36,9 @@ let idleSince = Date.now();
 let tickNo = 0;
 
 const norm = p => path.resolve(String(p).trim().replace(/^"+|"+$/g, ''));
-const isMd = p => EXTS.has(path.extname(p).toLowerCase());
+const isMd = p => MD_EXTS.has(path.extname(p).toLowerCase());
+const isViewable = p => VIEW_EXTS.has(path.extname(p).toLowerCase());
+const isScan = p => SCAN_EXTS.has(path.extname(p).toLowerCase());
 const key = p => p.toLowerCase();
 
 function readText(p) {
@@ -100,7 +104,7 @@ function walk(dir, out, depth) {
     if (out.length >= MAX_DIR_FILES) return;
     const fp = path.join(dir, d.name);
     if (d.isDirectory()) { if (!SKIP_DIRS.has(d.name) && !d.name.startsWith('.')) walk(fp, out, depth + 1); }
-    else if (d.isFile() && isMd(d.name)) out.push(fp);
+    else if (d.isFile() && isScan(d.name)) out.push(fp);
   }
 }
 
@@ -139,7 +143,7 @@ function openTarget(t) {
     inDir.sort((a, b) => b.mtime - a.mtime);
     return { file: inDir[0] ? inDir[0].path : null, target: p };
   }
-  if (!isMd(p)) throw new Error('只支持 .md / .markdown / .txt 文件');
+  if (!isViewable(p)) throw new Error('不支持预览该文件类型: ' + path.extname(p));
   targets.add(p);
   track(p, false);
   return { file: p, target: p };
@@ -159,7 +163,70 @@ function broadcast(obj) {
 }
 
 // ---------------- HTTP ----------------
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json' };
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.ico': 'image/x-icon', '.json': 'application/json',
+};
+
+function parseHrefTarget(baseFile, rawHref) {
+  let raw = String(rawHref || '').trim();
+  let hash = '';
+  const hi = raw.indexOf('#');
+  if (hi >= 0) { hash = raw.slice(hi); raw = raw.slice(0, hi); }
+  const qi = raw.indexOf('?');
+  if (qi >= 0) raw = raw.slice(0, qi);
+
+  let lineStart = null, lineEnd = null;
+  const lm = hash.match(/^#L(\d+)(?:-L?(\d+))?$/i);
+  if (lm) { lineStart = Number(lm[1]); lineEnd = lm[2] ? Number(lm[2]) : lineStart; }
+  const cm = !lm && raw.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+  if (cm && !/^[a-zA-Z]:/.test(cm[1] + ':')) {
+    raw = cm[1]; lineStart = Number(cm[2]); lineEnd = cm[3] ? Number(cm[3]) : lineStart;
+  } else if (!lm) {
+    const cmWin = raw.match(/^([a-zA-Z]:.+?):(\d+)(?:-(\d+))?$/);
+    if (cmWin) { raw = cmWin[1]; lineStart = Number(cmWin[2]); lineEnd = cmWin[3] ? Number(cmWin[3]) : lineStart; }
+  }
+
+  const baseDir = baseFile ? path.dirname(norm(baseFile)) : process.cwd();
+  const candidates = [];
+  const pushCandidate = p => { if (p && !candidates.includes(p)) candidates.push(p); };
+
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      let fp = decodeURIComponent(u.pathname);
+      if (/^\/[a-zA-Z]:/.test(fp)) fp = fp.slice(1);
+      if (u.host && u.host !== 'localhost') fp = '\\\\' + u.host + fp.replace(/\//g, '\\');
+      pushCandidate(path.resolve(fp));
+    } catch { }
+  } else {
+    const clean = raw.replace(/^<|>$/g, '');
+    let dec = clean;
+    try { dec = decodeURIComponent(clean); } catch { }
+    for (const s of [dec, clean]) {
+      if (!s) continue;
+      if (/^[a-zA-Z]:[\\/]/.test(s) || s.startsWith('\\\\')) pushCandidate(path.resolve(s));
+      else pushCandidate(path.resolve(baseDir, s));
+    }
+  }
+
+  for (const c of [...candidates]) {
+    if (!path.extname(c)) { pushCandidate(c + '.md'); pushCandidate(c + '.markdown'); }
+  }
+
+  for (const c of candidates) {
+    try {
+      const st = fs.statSync(c);
+      if (st.isDirectory()) return { kind: 'dir', path: c, hash, lineStart, lineEnd };
+      if (st.isFile()) {
+        if (isViewable(c) && st.size <= MAX_FILE_BYTES) return { kind: 'viewable', path: c, isMd: isMd(c), hash, lineStart, lineEnd };
+        return { kind: 'external', path: c, hash, lineStart, lineEnd };
+      }
+    } catch { }
+  }
+  return { kind: 'missing', path: candidates[0] || raw, hash, lineStart, lineEnd };
+}
 
 function sendJSON(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -183,16 +250,38 @@ function handle(req, res) {
       }
       case '/api/file': {
         const p = norm(q.get('path'));
-        if (!isMd(p)) return sendJSON(res, 400, { error: '只支持 .md / .markdown / .txt 文件' });
+        if (!isViewable(p)) return sendJSON(res, 400, { error: '不支持预览该文件类型: ' + path.extname(p) });
         const e = track(p, false);
         checkFile(e);
         const last = e.versions[e.versions.length - 1];
         const want = q.get('v') ? Number(q.get('v')) : last.v;
         const ver = e.versions.find(x => x.v === want) || last;
         return sendJSON(res, 200, {
-          path: e.path, name: path.basename(e.path), latest: last.v, v: ver.v, content: ver.content, missing: e.missing,
+          path: e.path, name: path.basename(e.path), ext: path.extname(e.path).toLowerCase(), isMd: isMd(e.path),
+          latest: last.v, v: ver.v, content: ver.content, missing: e.missing,
           versions: e.versions.map(x => ({ v: x.v, time: x.time, added: x.added, removed: x.removed })),
         });
+      }
+      case '/api/resolve': {
+        return sendJSON(res, 200, parseHrefTarget(q.get('base'), q.get('href')));
+      }
+      case '/api/openExternal': {
+        const p = norm(q.get('path'));
+        if (!fs.existsSync(p)) return sendJSON(res, 404, { error: '文件不存在' });
+        spawn('explorer.exe', [p], { detached: true, stdio: 'ignore' }).unref();
+        return sendJSON(res, 200, { ok: true });
+      }
+      case '/api/asset': {
+        const r = parseHrefTarget(q.get('base'), q.get('src'));
+        if (r.kind !== 'viewable' && r.kind !== 'external') { res.writeHead(404); return res.end('not found'); }
+        const ext = path.extname(r.path).toLowerCase();
+        if (!MIME[ext]) { res.writeHead(403); return res.end('forbidden'); }
+        fs.readFile(r.path, (err, buf) => {
+          if (err) { res.writeHead(404); return res.end('not found'); }
+          res.writeHead(200, { 'Content-Type': MIME[ext], 'Cache-Control': 'no-cache' });
+          res.end(buf);
+        });
+        return;
       }
       case '/api/events': {
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
@@ -276,8 +365,10 @@ async function main() {
   const target = posArgs[0] ? norm(posArgs[0]) : null;
   // 1) 已有实例：交给它
   let oldPort = null;
-  try { oldPort = Number(fs.readFileSync(PORT_FILE, 'utf8')); } catch { }
-  for (const port of [oldPort, BASE_PORT].filter(Boolean)) {
+  if (!process.env.MDW_PORT) {
+    try { oldPort = Number(fs.readFileSync(PORT_FILE, 'utf8')); } catch { }
+  }
+  for (const port of [...new Set([oldPort, BASE_PORT].filter(Boolean))]) {
     const info = await getJSON(port, '/api/ping').catch(() => null);
     if (info && info.app === 'md-live-watch') {
       let r = { clients: 0 };
@@ -290,7 +381,7 @@ async function main() {
   // 2) 新启动
   const server = http.createServer(handle);
   const port = await listen(server, BASE_PORT);
-  try { fs.writeFileSync(PORT_FILE, String(port)); } catch { }
+  if (!process.env.MDW_PORT) { try { fs.writeFileSync(PORT_FILE, String(port)); } catch { } }
   if (target) { try { openTarget(target); } catch (e) { console.error(e.message); } }
   setInterval(tick, 300);
   console.log(`[md-live-watch] http://127.0.0.1:${port}/  session=${SESSION}`);
