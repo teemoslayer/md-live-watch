@@ -1,6 +1,6 @@
 # AGENTS.md — md-live-watch 协作指南
 
-`md-live-watch` 是零依赖本地文档实时监视器：Agent 原地修改 Markdown 或代码/差异文件时，浏览器页面通过 SSE 自动热刷新，按「上次已阅」基线高亮块级与代码行级变更，并支持代码块一键复制、嵌套面包屑与树形文件进度追踪。
+`md-live-watch` 是零依赖本地文档实时监视器：Agent 原地修改 Markdown 或代码/差异文件时，浏览器页面通过 SSE 自动热刷新，按「上次已阅」基线高亮块级与代码行级变更，并支持代码块一键复制、嵌套面包屑与方案大纲树进度打卡。
 
 ## 目录与模块
 
@@ -8,7 +8,7 @@
 |---|---|
 | `server.js` | Node 标准库 HTTP/SSE 服务（默认端口 `7788`，可用 `MDW_PORT` 覆盖）；单实例复用（`.port`）；300ms 轮询防抖；内存保留最多 100 版快照；无连接 90 分钟自动退出 |
 | `public/index.html` | 单页骨架与顶栏/侧边栏控件 |
-| `public/app.js` | Markdown/代码/Diff 渲染、块/行级变更比对、锚点 slug 跳转、嵌套面包屑（`S.trail`）、树形文件目录与已看状态（`sessionStorage`）、SSE 监听 |
+| `public/app.js` | Markdown/代码/Diff 渲染、块/行级变更比对、锚点 slug 跳转、嵌套面包屑（`S.trail`）、文件目录未读红点（`sessionStorage`）、方案大纲树章节/外链子文件打卡（`mdw:secDone`/`mdw:done`，`localStorage`）、SSE 监听 |
 | `public/style.css` | 亮/暗双主题与布局样式（`data-theme="light|dark"`） |
 | `public/vendor/` | 离线前端依赖（`marked`、`highlight.js`、`diff`、`mermaid`），**保持完全离线可用，勿改为在线 CDN** |
 | `mdwatch.vbs` | 无黑窗启动器，读取同目录 `node.path` 拉起 `server.js` |
@@ -26,7 +26,7 @@
 ## 开发约束
 
 1. **零外部运行时依赖**：后端仅用 Node 内置模块，前端保持原生 JS/CSS + `public/vendor/` 离线资源，不要引入需要打包构建的框架或 `node_modules`。
-2. **目录扫描范围保持克制**：`SCAN_EXTS` 仅自动扫 `.md`/`.markdown`/`.mdx`/`.txt`，代码与 `.diff`/`.patch` 文件通过点击链接或 `POST /api/resolveBatch` 按需纳入跟踪，避免扫描大工程卡顿。
+2. **目录扫描范围保持克制**：`SCAN_EXTS` 仅自动扫 `.md`/`.markdown`/`.mdx`，`.txt`、代码与 `.diff`/`.patch` 文件仅在文档链接引用（`POST /api/resolveBatch`）或手动打开时按需纳入跟踪，并在文件项上记录 `source`（`scan`/`manual`/`link`/`view`）；「文件」页签只列主动监视的主方案与手动打开的文件，避免扫描大工程卡顿和 `.txt` 片段噪音。
 3. **`.gitignore` 产物勿入库**：本机运行生成的 `.port`、`node.path` 和 `demo/需求示例-改动方案.md` 均已忽略，提交前用 `git status` 确认工作区干净。
 
 ## 验证与热重启规范

@@ -17,7 +17,7 @@ const PORT_FILE = path.join(ROOT, '.port');
 const BASE_PORT = Number(process.env.MDW_PORT) || 7788;
 const MD_EXTS = new Set(['.md', '.markdown', '.mdx']);
 const VIEW_EXTS = new Set([...MD_EXTS, '.txt', '.diff', '.patch', '.java', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.sql', '.json', '.xml', '.html', '.htm', '.jsp', '.css', '.scss', '.less', '.py', '.sh', '.bat', '.cmd', '.ps1', '.yml', '.yaml', '.properties', '.ini', '.conf', '.log', '.csv', '.vue', '.go', '.rs', '.c', '.cpp', '.h', '.hpp', '.groovy', '.kt', '.gradle', '.ftl', '.vm']);
-const SCAN_EXTS = new Set([...MD_EXTS, '.txt']);
+const SCAN_EXTS = new Set([...MD_EXTS]);
 const SKIP_DIRS = new Set(['node_modules', '.git', '.obsidian', '.idea', '.vscode', 'target', 'dist', 'build', '.trash', '__pycache__']);
 const MAX_VERSIONS = 100;
 const MAX_DIR_FILES = 800;
@@ -60,16 +60,19 @@ function lineStats(a, b) {
   return { added, removed };
 }
 
-function track(p, fromDir) {
+function track(p, source) {
   const k = key(p);
   let e = files.get(k);
-  if (e) { if (!fromDir) e.explicit = true; return e; }
+  if (e) {
+    if (source === 'manual') { e.explicit = true; e.source = 'manual'; }
+    return e;
+  }
   const st = fs.statSync(p);
   if (!st.isFile()) throw new Error('不是文件: ' + p);
   if (st.size > MAX_FILE_BYTES) throw new Error('文件过大（>3MB）: ' + p);
   const content = readText(p);
   e = {
-    path: p, explicit: !fromDir, sig: st.mtimeMs + ':' + st.size, pend: null, mtime: st.mtimeMs, missing: false,
+    path: p, explicit: source === 'manual', source: source || 'view', sig: st.mtimeMs + ':' + st.size, pend: null, mtime: st.mtimeMs, missing: false,
     versions: [{ v: 1, time: Date.now(), content, added: 0, removed: 0 }],
   };
   files.set(k, e);
@@ -118,7 +121,7 @@ function scanDirs(initial) {
     walk(t, found, 0);
     for (const fp of found) {
       if (files.has(key(fp))) continue;
-      try { track(fp, true); added = true; if (!initial) broadcast({ type: 'new', path: fp }); } catch { }
+      try { track(fp, 'scan'); added = true; if (!initial) broadcast({ type: 'new', path: fp }); } catch { }
     }
   }
   if (added) broadcast({ type: 'files' });
@@ -139,13 +142,15 @@ function openTarget(t) {
   if (st.isDirectory()) {
     targets.add(p);
     scanDirs(true);
-    const inDir = [...files.values()].filter(e => key(e.path).startsWith(key(p) + path.sep) && !e.missing);
+    const inDir = [...files.values()].filter(e =>
+      key(e.path).startsWith(key(p) + path.sep) && !e.missing && isMd(e.path) &&
+      (e.source === 'scan' || e.source === 'manual'));
     inDir.sort((a, b) => b.mtime - a.mtime);
     return { file: inDir[0] ? inDir[0].path : null, target: p };
   }
   if (!isViewable(p)) throw new Error('不支持预览该文件类型: ' + path.extname(p));
   targets.add(p);
-  track(p, false);
+  track(p, 'manual');
   return { file: p, target: p };
 }
 
@@ -154,7 +159,7 @@ function fileList() {
     .filter(e => !e.missing)
     .sort((a, b) => b.mtime - a.mtime)
     .slice(0, 400)
-    .map(e => ({ path: e.path, name: path.basename(e.path), dir: path.dirname(e.path), mtime: e.mtime, v: e.versions[e.versions.length - 1].v, explicit: e.explicit }));
+    .map(e => ({ path: e.path, name: path.basename(e.path), dir: path.dirname(e.path), mtime: e.mtime, v: e.versions[e.versions.length - 1].v, explicit: e.explicit, source: e.source }));
 }
 
 function broadcast(obj) {
@@ -251,7 +256,7 @@ function handle(req, res) {
       case '/api/file': {
         const p = norm(q.get('path'));
         if (!isViewable(p)) return sendJSON(res, 400, { error: '不支持预览该文件类型: ' + path.extname(p) });
-        const e = track(p, false);
+        const e = track(p, 'view');
         checkFile(e);
         const last = e.versions[e.versions.length - 1];
         const want = q.get('v') ? Number(q.get('v')) : last.v;
@@ -278,7 +283,7 @@ function handle(req, res) {
               const r = parseHrefTarget(base, href);
               if (r.kind === 'viewable') {
                 const existed = files.has(key(r.path));
-                try { track(r.path, true); if (!existed) added = true; } catch { }
+                try { track(r.path, 'link'); if (!existed) added = true; } catch { }
               }
               results.push({ href, ...r });
             }

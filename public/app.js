@@ -13,7 +13,8 @@ const S = {
   session: '', path: null, isMd: true, ext: '.md', versions: [], latest: 0, showV: 0, follow: true, baseSel: 'ack',
   mode: 'preview', cache: new Map(), shown: null /* {path, text} 上次渲染的内容 */,
   changes: [], cur: -1, files: [], loading: null, again: false,
-  navBack: [], trail: [], pendingNav: null, dirState: new Map(), discovered: new Set(),
+  navBack: [], trail: [], pendingNav: null, dirState: new Map(),
+  scheme: null, schemeRoot: null, activeSec: null, targets: [],
 };
 let codeStore = [];
 const oldRawStore = new Map();
@@ -65,6 +66,43 @@ function clearDoneFor(paths) {
   if (n) saveDone();
   return n;
 }
+// 大纲「章节已落地」：localStorage，key = 方案路径小写::章节标识
+const SEC_DONE_KEY = 'mdw:secDone';
+function loadSecDoneMap() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SEC_DONE_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+const secDoneMap = loadSecDoneMap();
+const secKeyOf = (rootPath, skey) => String(rootPath || '').toLowerCase() + '::' + String(skey || '');
+const isSecDone = (rootPath, skey) => {
+  const k = secKeyOf(rootPath, skey);
+  return !!k && k !== '::' && Object.prototype.hasOwnProperty.call(secDoneMap, k);
+};
+function saveSecDone() { try { localStorage.setItem(SEC_DONE_KEY, JSON.stringify(secDoneMap)); } catch { } }
+function setSecDone(rootPath, skey, on) {
+  const k = secKeyOf(rootPath, skey);
+  if (!k || k === '::') return;
+  if (on) secDoneMap[k] = Date.now(); else delete secDoneMap[k];
+  saveSecDone();
+}
+// 子文件 → 所属主方案（sessionStorage，刷新/重启后仍能继续显示同一套大纲）
+const ROOT_MAP_KEY = 'mdw:rootMap';
+function loadRootMap() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(ROOT_MAP_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+function saveRootMap(m) { try { sessionStorage.setItem(ROOT_MAP_KEY, JSON.stringify(m)); } catch { } }
+function setSchemeRootMap(subPath, rootPath) {
+  if (!subPath || !rootPath) return;
+  const m = loadRootMap(); m[String(subPath).toLowerCase()] = rootPath; saveRootMap(m);
+}
+function getSchemeRootMap(subPath) { return subPath ? (loadRootMap()[String(subPath).toLowerCase()] || null) : null; }
+const baseName = p => String(p || '').split(/[\\/]/).pop() || '';
+const isMdName = p => /\.(md|markdown|mdx)$/i.test(String(p || ''));
 const hhmmss = t => new Date(t).toTimeString().slice(0, 8);
 function ago(t) {
   const s = (Date.now() - t) / 1000;
@@ -209,7 +247,6 @@ function renderPreview(baseText, showText) {
   fixLinksAndAssets();
   runMermaid();
   buildToc();
-  discoverLinkedFiles();
   S.changes = $$('#doc .chg');
   const freshEls = $$('#doc .fresh');
   if (opt.autoJump && freshEls.length && !S.pendingNav) { freshEls[0].scrollIntoView({ block: 'center' }); S.cur = S.changes.indexOf(freshEls[0]); }
@@ -226,7 +263,6 @@ function renderCodeFile(meta, baseText, showText) {
   const doc = $('#doc');
   doc.className = 'md' + (opt.wide ? ' wide' : '');
   doc.innerHTML = renderCode(showText, lang, oldT);
-  renderCodeSidebar();
   S.changes = $$('#doc .ln.add, #doc .ln.del');
   const addN = $$('#doc .ln.add').length, delN = $$('#doc .ln.del').length;
   return { n: S.changes.length, text: S.changes.length ? `${S.changes.length} 行改动 · +${addN} −${delN}` : '无改动', fresh: 0 };
@@ -304,7 +340,6 @@ function renderDiff(baseText, showText) {
   const doc = $('#doc');
   doc.className = 'diffview' + (opt.wide ? ' wide' : '');
   doc.innerHTML = hunks ? `<table class="dt">${rows.join('')}</table>` : '<p class="empty">两个版本内容一致</p>';
-  $('#toc').innerHTML = '<div class="muted">Diff 模式下无大纲</div>';
   S.changes = $$('#doc tr.chg');
   return { n: hunks, text: hunks ? `${hunks} 处改动 · +${add} −${del} 行` : '无改动', fresh: 0 };
 }
@@ -318,13 +353,18 @@ function slugify(s, collapse = false) {
   return r;
 }
 
+function visibleDocHeadings() {
+  return $$('#doc h1, #doc h2, #doc h3, #doc h4').filter(h => !h.closest('.delbody'));
+}
+
 function buildToc() {
-  const allHs = $$('#doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6');
+  const allHs = $$('#doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6').filter(h => !h.closest('.delbody'));
   const used = new Set($$('#doc [id]').map(el => el.id).filter(Boolean));
   allHs.forEach((h, i) => {
     h.dataset.hid = 'h-' + i;
-    h.dataset.slug = slugify(h.textContent, false);
-    h.dataset.slugc = slugify(h.textContent, true);
+    h.dataset.plain = h.textContent.trim();
+    h.dataset.slug = slugify(h.dataset.plain, false);
+    h.dataset.slugc = slugify(h.dataset.plain, true);
     if (!h.id) {
       const base = h.dataset.slug || ('h-' + i);
       let id = base, n = 1;
@@ -333,27 +373,56 @@ function buildToc() {
       used.add(id);
     }
   });
-  const hs = allHs.filter(h => Number(h.tagName[1]) <= 4);
-  const toc = $('#toc');
-  if (!hs.length) { toc.innerHTML = '<div class="muted">没有标题</div>'; return; }
-  toc.innerHTML = hs.map(h => {
-    const changed = h.closest('.chg') ? ' changed' : '';
-    return `<a href="#${esc(h.id)}" class="l${h.tagName[1]}${changed}" data-hid="${h.dataset.hid}">${esc(h.textContent)}</a>`;
-  }).join('');
-  spy();
 }
 
 function spy() {
+  if (!S.scheme || !S.path || !S.isMd || S.mode === 'diff') return;
+  if (String(S.scheme.rootPath || '').toLowerCase() !== S.path.toLowerCase()) return;
+  // 程序化滚动（大纲跳转 / 顶栏下一项）期间不要把主动选中的章节改掉
+  if (Date.now() < (S.spyLock || 0)) return;
   const top = $('#main').getBoundingClientRect().top + 60;
   let act = null;
-  for (const h of $$('#doc h1, #doc h2, #doc h3, #doc h4')) {
-    if (h.getBoundingClientRect().top <= top) act = h.dataset.hid; else break;
+  for (const h of visibleDocHeadings()) {
+    if (h.getBoundingClientRect().top <= top) act = h.dataset.skey || act; else break;
   }
-  $$('#toc a').forEach(a => a.classList.toggle('on', a.dataset.hid === act));
+  if (act && act !== S.activeSec) { S.activeSec = act; updateSchemeActive(); }
+}
+
+function updateSchemeActive() {
+  const rootView = S.scheme && S.path && S.isMd && S.mode !== 'diff' && S.scheme.rootPath.toLowerCase() === S.path.toLowerCase();
+  $$('#toc .ts-row.sec').forEach(row => row.classList.toggle('on', !!rootView && row.dataset.skey === S.activeSec));
+}
+
+// 正文标题旁的小打卡图标：与大纲章节状态保持一致
+function applyHeadingSkeys() {
+  const scheme = S.scheme;
+  if (!scheme || !scheme.rootIsMd || !S.path || !S.isMd || S.mode === 'diff') return;
+  if (S.path.toLowerCase() !== scheme.rootPath.toLowerCase()) return;
+  const hs = visibleDocHeadings();
+  const secs = scheme.sectionsDocOrder || [];
+  hs.forEach((h, i) => {
+    const sec = secs[i];
+    if (!sec) return;
+    h.dataset.skey = sec.skey;
+    let ic = h.querySelector('.hchk');
+    if (!ic) {
+      ic = document.createElement('span');
+      ic.className = 'hchk fchk';
+      ic.dataset.secToggle = '1';
+      h.appendChild(ic);
+    }
+    ic.dataset.skey = sec.skey;
+    const done = isSecDone(scheme.rootPath, sec.skey);
+    ic.classList.toggle('done', done);
+    ic.classList.toggle('todo', !done);
+    ic.textContent = done ? '☑' : '☐';
+    ic.title = done ? '已落地 · 点击取消' : '标为已落地';
+  });
 }
 
 function scrollEl(el, block = 'start') {
   const main = $('#main');
+  S.spyLock = Date.now() + 800;
   const mr = main.getBoundingClientRect(), er = el.getBoundingClientRect();
   const y = block === 'center'
     ? main.scrollTop + (er.top - mr.top) - mr.height / 2 + er.height / 2
@@ -374,11 +443,14 @@ function findAnchorTarget(rawHash) {
       if (el.id === cand || el.getAttribute('name') === cand) return el;
     }
   }
+  const heads = $$('#doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6').filter(h => !h.closest('.delbody'));
+  const bySkey = heads.find(h => h.dataset.skey && (h.dataset.skey === dec || h.dataset.skey === raw));
+  if (bySkey) return bySkey;
   const q1 = slugify(dec, false), q2 = slugify(dec, true), qLow = dec.trim().toLowerCase();
-  const hs = $$('#doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6');
+  const hs = heads;
   return hs.find(h => h.dataset.slug === q1 || h.dataset.slugc === q2 || h.id.toLowerCase() === qLow)
-    || hs.find(h => q2 && (h.dataset.slugc === q2 || slugify(h.textContent.replace(/^[\d一二三四五六七八九十]+[、.．)\s]+/, ''), true) === q2))
-    || hs.find(h => qLow.length >= 3 && h.textContent.toLowerCase().includes(qLow));
+    || hs.find(h => q2 && (h.dataset.slugc === q2 || slugify((h.dataset.plain || h.textContent).replace(/^[\d一二三四五六七八九十]+[、.．)\s]+/, ''), true) === q2))
+    || hs.find(h => qLow.length >= 3 && (h.dataset.plain || h.textContent).toLowerCase().includes(qLow));
 }
 
 function scrollToNav(nav) {
@@ -401,7 +473,10 @@ function scrollToNav(nav) {
   if (nav.hash) {
     if (nav.hash === '#') { $('#main').scrollTo({ top: 0, behavior: 'smooth' }); return; }
     const target = findAnchorTarget(nav.hash);
-    if (target) scrollEl(target, 'start');
+    if (target) {
+      if (target.dataset && target.dataset.skey) { S.activeSec = target.dataset.skey; updateSchemeActive(); }
+      scrollEl(target, 'start');
+    }
     else toast('未找到页内锚点：' + decodeSafe(nav.hash));
     return;
   }
@@ -496,11 +571,11 @@ function buildFileTree(entries) {
   return root;
 }
 
-function countTree(node) {
-  let total = node.items.length, visited = 0, done = 0;
-  for (const f of node.items) { if (isVisited(f.path)) visited++; if (isDone(f.path)) done++; }
-  for (const d of node.dirs.values()) { const c = countTree(d); total += c.total; visited += c.visited; done += c.done; }
-  return { total, visited, done };
+function countTreeUnseen(node) {
+  let total = node.items.length, unseen = 0;
+  for (const f of node.items) { if (isUnseen(f)) unseen++; }
+  for (const d of node.dirs.values()) { const c = countTreeUnseen(d); total += c.total; unseen += c.unseen; }
+  return { total, unseen };
 }
 
 const sortTreeFiles = (a, b) => {
@@ -514,27 +589,20 @@ function renderTreeNode(node, depth) {
   const filesSorted = [...node.items].sort(sortTreeFiles);
   for (const f of filesSorted) {
     const active = S.path && f.path.toLowerCase() === S.path.toLowerCase();
-    const vis = isVisited(f.path);
     const unseen = isUnseen(f);
-    const done = isDone(f.path);
-    let icon;
-    if (unseen) icon = '<i class="nb fstat" data-done-toggle="1" title="有未读变动 · 点击标为已落地"></i>';
-    else if (done) icon = '<span class="fchk done fstat" data-done-toggle="1" title="已落地 · 点击取消">☑</span>';
-    else if (vis) icon = '<span class="fchk seen fstat" data-done-toggle="1" title="仅浏览过 · 点击标为已落地">○</span>';
-    else icon = '<span class="fchk todo fstat" data-done-toggle="1" title="未读 · 点击标为已落地">☐</span>';
     const ver = f.v > 1 ? `v${f.v}` : '';
     html.push(`<a class="file${active ? ' on' : ''}" data-path="${esc(f.path)}" title="${esc(f.path)}">
-      ${icon}<span class="fn">${esc(f.name)}</span>${ver ? `<span class="fm">${ver}</span>` : ''}</a>`);
+      ${unseen ? '<i class="nb" title="有未读变动"></i>' : ''}<span class="fn">${esc(f.name)}</span>${ver ? `<span class="fm">${ver}</span>` : ''}</a>`);
   }
   const dirsSorted = [...node.dirs.values()].sort(sortTreeDirs);
   for (const d of dirsSorted) {
-    const c = countTree(d);
+    const c = countTreeUnseen(d);
     const key = d.dirPath.toLowerCase();
     const hasActive = S.path && (S.path.toLowerCase().startsWith(key + '\\') || S.path.toLowerCase().startsWith(key + '/'));
     const st = S.dirState.get(key);
     const open = st ? st === 'open' : (hasActive || (depth === 0 && dirsSorted.length <= 4));
     html.push(`<div class="fdir${open ? '' : ' closed'}" data-dir="${esc(key)}">
-      <div class="fdir-h" title="${esc(d.dirPath)}"><span class="arr">▾</span><span class="dname">📁 ${esc(d.name)}</span><span class="dcnt${c.total && c.done === c.total ? ' all' : ''}" title="已落地 ${c.done}/${c.total} · 已看 ${c.visited}/${c.total}">${c.done}/${c.total}</span></div>
+      <div class="fdir-h" title="${esc(d.dirPath)}"><span class="arr">▾</span><span class="dname">📁 ${esc(d.name)}</span>${c.unseen ? `<span class="dcnt unread" title="未读更新 ${c.unseen} 个">● ${c.unseen}</span>` : ''}</div>
       <div class="fdir-c">${renderTreeNode(d, depth + 1)}</div>
     </div>`);
   }
@@ -544,19 +612,10 @@ function renderTreeNode(node, depth) {
 function renderFileTreeHtml(entries, headerText) {
   const root = buildFileTree(entries);
   if (!root) return '<div class="muted">还没有文件</div>';
-  const c = countTree(root);
+  const c = countTreeUnseen(root);
   const label = headerText || pathSegs(root.dirPath).pop() || root.name;
-  return `<div class="tree-hdr"><span title="${esc(root.dirPath)}">📂 ${esc(label)}</span><span title="已落地 ${c.done}/${c.total} · 已看 ${c.visited}/${c.total}">已落地 ${c.done}/${c.total}</span></div>` +
+  return `<div class="tree-hdr"><span title="${esc(root.dirPath)}">📂 ${esc(label)}</span><span class="tree-stat" title="未读更新文件数">${c.unseen ? `未读 ${c.unseen}` : ''}</span></div>` +
     `<div class="ftree">${renderTreeNode(root, 0)}</div>`;
-}
-
-function getSchemeFiles() {
-  if (!S.files.length) return [];
-  const rootFile = S.trail.length ? S.trail[0].path : S.path;
-  if (!rootFile) return S.files;
-  const baseDir = dirOf(rootFile).toLowerCase();
-  const sub = S.files.filter(f => f.path.toLowerCase().startsWith(baseDir + '\\') || f.path.toLowerCase().startsWith(baseDir + '/'));
-  return sub.length >= 2 ? sub : S.files;
 }
 
 function fileEntry(p) {
@@ -567,94 +626,390 @@ function isUnseen(f) {
   const ack = getAck(f.path);
   return ack != null ? f.v > ack : f.v > 1;
 }
+const isMainFile = f => !!(f && (f.source === 'scan' || f.source === 'manual' || f.explicit === true || (f.source == null && isMdName(f.path))));
+function mainFiles() { return (S.files || []).filter(isMainFile); }
+function updateFilesBadge() {
+  const cur = S.path ? S.path.toLowerCase() : '';
+  const n = mainFiles().filter(f => f.path.toLowerCase() !== cur && isUnseen(f)).length;
+  $('#filesBadge').textContent = n ? String(n) : '';
+}
 
-// 目录树顺序（与 renderTreeNode 一致）：文件先按 .md 优先、名称排序，再按目录名深度优先
-function collectTreeOrder(node, out) {
-  [...node.items].sort(sortTreeFiles).forEach(f => out.push(f));
-  [...node.dirs.values()].sort(sortTreeDirs).forEach(d => collectTreeOrder(d, out));
-  return out;
+// ---------- 方案大纲树（章节 + 外链子文件） ----------
+let schemeSeq = 0;
+
+function tokenPlainText(tok) {
+  if (!tok) return '';
+  if (typeof tok === 'string') return tok;
+  if (Array.isArray(tok.tokens) && tok.tokens.length) return tok.tokens.map(tokenPlainText).join('');
+  if (tok.type === 'br') return ' ';
+  if (tok.type === 'image') return tok.text || '';
+  return tok.text != null ? String(tok.text) : '';
 }
-function schemeFilesOrdered() {
-  const list = getSchemeFiles();
-  if (!list.length) return [];
-  const root = buildFileTree(list);
-  return root ? collectTreeOrder(root, []) : list;
+
+function collectTokenLinks(obj, out) {
+  if (!obj || typeof obj !== 'object') return;
+  if (Array.isArray(obj)) { for (const x of obj) collectTokenLinks(x, out); return; }
+  if (obj.type === 'link' && obj.href) { out.push({ href: obj.href, text: tokenPlainText(obj) || obj.href }); return; }
+  if (obj.type === 'html' && obj.raw) {
+    const re = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(obj.raw))) out.push({ href: m[1], text: m[2].replace(/<[^>]+>/g, '').trim() || m[1] });
+    return;
+  }
+  if (obj.tokens) collectTokenLinks(obj.tokens, out);
+  if (obj.items) collectTokenLinks(obj.items, out);
+  if (obj.header) collectTokenLinks(obj.header, out);
+  if (obj.rows) collectTokenLinks(obj.rows, out);
 }
-function nextUndoneInScheme() {
-  const list = schemeFilesOrdered();
-  if (!list.length) return null;
-  const curKey = S.path ? S.path.toLowerCase() : '';
-  const idx = list.findIndex(f => f.path.toLowerCase() === curKey);
-  for (let step = 1; step <= list.length; step++) {
-    const f = list[(idx + step + list.length) % list.length];
-    if (f.path.toLowerCase() === curKey) continue;
-    if (!isDone(f.path)) return f;
+
+function isLocalPreviewHref(href) {
+  const h = String(href || '').trim();
+  if (!h || h.startsWith('#')) return false;
+  if (/^(https?:|mailto:|tel:|javascript:|data:|blob:)/i.test(h)) return false;
+  return true;
+}
+
+function parseSchemeMarkdown(text, rootPath) {
+  const tokens = marked.lexer(text || '');
+  const rootNodes = [];
+  const stack = [];
+  const sectionsDocOrder = [];
+  const links = [];
+  const slugCounts = new Map();
+  let headingNo = 0;
+  const makeSkey = title => {
+    const base = slugify(title, true) || ('h-' + (headingNo++));
+    const n = slugCounts.get(base) || 0;
+    slugCounts.set(base, n + 1);
+    return n ? `${base}-${n}` : base;
+  };
+  for (const tok of tokens) {
+    if (tok.type === 'heading' && tok.depth <= 4) {
+      const title = tokenPlainText(tok).trim() || '未命名章节';
+      const node = { type: 'section', depth: tok.depth, title, skey: makeSkey(title), subfiles: [], children: [], parent: null };
+      while (stack.length && stack[stack.length - 1].depth >= node.depth) stack.pop();
+      if (stack.length) { node.parent = stack[stack.length - 1]; stack[stack.length - 1].children.push(node); }
+      else rootNodes.push(node);
+      stack.push(node);
+      sectionsDocOrder.push(node);
+      continue;
+    }
+    const found = [];
+    collectTokenLinks(tok, found);
+    for (const l of found) {
+      if (!isLocalPreviewHref(l.href)) continue;
+      links.push({ href: l.href.trim(), section: stack.length ? stack[stack.length - 1] : null });
+    }
+  }
+  const hrefs = [...new Set(links.map(l => l.href))].slice(0, 250);
+  return { rootPath, rootNodes, sectionsDocOrder, orphans: [], links, hrefs };
+}
+
+function attachResolvedLinks(parsed, results) {
+  const byHref = new Map();
+  for (const r of results || []) if (r && r.href) byHref.set(r.href, r);
+  const seen = new Set([String(parsed.rootPath || '').toLowerCase()]);
+  for (const l of parsed.links) {
+    const r = byHref.get(l.href);
+    if (!r || r.kind !== 'viewable' || !r.path) continue;
+    const k = String(r.path).toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const node = {
+      type: 'file', path: r.path, name: baseName(r.path),
+      hash: r.hash || '', lineStart: r.lineStart == null ? null : r.lineStart,
+      lineEnd: r.lineEnd == null ? null : r.lineEnd,
+      parentSkey: l.section ? l.section.skey : null,
+      parentTitle: l.section ? l.section.title : '',
+    };
+    if (l.section) l.section.subfiles.push(node); else parsed.orphans.push(node);
+  }
+}
+
+function finalizeScheme(rootPath, rootIsMd, parsed) {
+  const scheme = {
+    rootPath, rootName: baseName(rootPath), rootIsMd,
+    sections: parsed ? parsed.rootNodes : [],
+    sectionsDocOrder: parsed ? parsed.sectionsDocOrder : [],
+    orphans: parsed ? parsed.orphans : [],
+    flat: [], byPath: new Map(), hasSubfiles: false, unit: '节',
+  };
+  if (parsed && rootIsMd) {
+    if (!scheme.sections.length) {
+      const syn = { type: 'section', depth: 1, title: '全文', skey: '__all__', subfiles: [], children: [], parent: null };
+      syn.subfiles.push(...scheme.orphans.splice(0));
+      scheme.sections.push(syn);
+    }
+    const walk = n => {
+      scheme.flat.push(n);
+      for (const f of n.subfiles) scheme.flat.push(f);
+      for (const c of n.children) walk(c);
+    };
+    for (const f of scheme.orphans) scheme.flat.push(f);
+    for (const s of scheme.sections) walk(s);
+  }
+  for (const n of scheme.flat) if (n.type === 'file') scheme.byPath.set(n.path.toLowerCase(), n);
+  scheme.hasSubfiles = [...scheme.byPath.values()].length > 0;
+  scheme.unit = (rootIsMd && !scheme.hasSubfiles) ? '节' : '项';
+  return scheme;
+}
+
+function fallbackSchemeForFile(p) {
+  const node = { type: 'file', path: p, name: baseName(p), parentSkey: null, parentTitle: '' };
+  return {
+    rootPath: p, rootName: baseName(p), rootIsMd: false,
+    sections: [], sectionsDocOrder: [], orphans: [node], flat: [node],
+    byPath: new Map([[String(p).toLowerCase(), node]]), hasSubfiles: false, unit: '项',
+  };
+}
+
+function schemeNodeDone(scheme, n) {
+  return n.type === 'section' ? isSecDone(scheme.rootPath, n.skey) : isDone(n.path);
+}
+const schemeNodeName = n => (n.type === 'section' ? n.title : n.name);
+function findSecNode(list, skey) {
+  for (const s of list || []) {
+    if (s.skey === skey) return s;
+    const c = findSecNode(s.children, skey);
+    if (c) return c;
   }
   return null;
 }
 
-// 点击树里的状态图标：只切换 done，不打开文件；标为已落地时顺带把最新版本记为已阅以消除红点
-function toggleDoneFromTree(p) {
+function renderSchemeOutline() {
+  const scheme = S.scheme;
+  const toc = $('#toc');
+  if (!scheme) { toc.innerHTML = '<div class="muted">加载大纲…</div>'; return; }
+  const isRootView = !!(S.path && S.isMd && S.mode !== 'diff' && S.path.toLowerCase() === scheme.rootPath.toLowerCase());
+  const flat = scheme.flat || [];
+  let doneN = 0;
+  for (const n of flat) if (schemeNodeDone(scheme, n)) doneN++;
+  const renderFileRow = (f, parentDepth) => {
+    const active = S.path && f.path.toLowerCase() === S.path.toLowerCase();
+    const done = isDone(f.path);
+    const ent = fileEntry(f.path);
+    const unseen = ent ? isUnseen(ent) : false;
+    const pad = 6 + parentDepth * 14;
+    return `<div class="ts-row sub${active ? ' on' : ''}" data-path="${esc(f.path)}" style="padding-left:${pad}px">
+      <span class="fchk ${done ? 'done' : 'todo'}" data-sub-toggle="1" data-path="${esc(f.path)}" title="${done ? '已落地 · 点击取消' : '标为已落地'}">${done ? '☑' : '☐'}</span>
+      ${unseen ? '<i class="nb" title="有未读变动"></i>' : ''}
+      <a href="#" class="ts-link" data-sub-link="1" data-path="${esc(f.path)}" title="${esc(f.path)}${f.lineStart ? ` · 第 ${f.lineStart} 行` : ''}">${esc(f.name)}</a>
+    </div>`;
+  };
+  const renderSec = n => {
+    const done = isSecDone(scheme.rootPath, n.skey);
+    const active = isRootView && S.activeSec === n.skey;
+    const pad = 6 + (n.depth - 1) * 14;
+    let out = `<div class="ts-row sec l${n.depth}${active ? ' on' : ''}" data-skey="${esc(n.skey)}" style="padding-left:${pad}px">
+      <span class="fchk ${done ? 'done' : 'todo'}" data-sec-toggle="1" data-skey="${esc(n.skey)}" title="${done ? '已落地 · 点击取消' : '标为已落地'}">${done ? '☑' : '☐'}</span>
+      <a href="#" class="ts-link" data-sec-link="1" data-skey="${esc(n.skey)}" title="${esc(n.title)}">${esc(n.title)}</a>
+    </div>`;
+    for (const f of n.subfiles) out += renderFileRow(f, n.depth);
+    for (const c of n.children) out += renderSec(c);
+    return out;
+  };
+  let html = `<div class="tree-hdr"><span title="${esc(scheme.rootPath)}">📄 ${esc(scheme.rootName)}</span><span class="tree-stat" title="当前方案大纲完成进度">已落地 ${doneN}/${flat.length} ${esc(scheme.unit)}</span></div><div class="outline-tree">`;
+  for (const f of scheme.orphans) html += renderFileRow(f, 0);
+  for (const s of scheme.sections) html += renderSec(s);
+  html += '</div>';
+  toc.innerHTML = html;
+}
+
+function toggleSchemeSection(skey) {
+  const scheme = S.scheme;
+  if (!scheme || !skey) return;
+  const sec = (scheme.sectionsDocOrder || []).find(s => s.skey === skey) || findSecNode(scheme.sections, skey);
+  const on = !isSecDone(scheme.rootPath, skey);
+  setSecDone(scheme.rootPath, skey, on);
+  applyHeadingSkeys();
+  renderSchemeOutline();
+  toast(on ? `已标为已落地：${sec ? sec.title : ''}` : '已取消落地标记');
+}
+
+function toggleSchemeSub(p) {
+  if (!p) return;
   const f = fileEntry(p);
   const unseen = f ? isUnseen(f) : false;
   const on = unseen ? true : !isDone(p);
   setDone(p, on);
-  if (on && f) setAck(p, f.v);
+  if (on) {
+    let v = f ? f.v : 0;
+    if (S.path && p.toLowerCase() === S.path.toLowerCase()) v = Math.max(v, S.latest || 0);
+    if (v) setAck(p, v);
+  }
+  renderSchemeOutline();
   refreshFiles();
   toast(on ? '已标为已落地 ✓' : '已取消落地标记');
 }
 
+function openSchemeSection(skey) {
+  const scheme = S.scheme;
+  if (!scheme || !skey || !scheme.rootIsMd) return;
+  const sameDoc = !!(S.path && S.isMd && S.mode !== 'diff' && S.path.toLowerCase() === scheme.rootPath.toLowerCase());
+  if (sameDoc) {
+    const el = visibleDocHeadings().find(h => h.dataset.skey === skey);
+    if (el) { S.activeSec = skey; updateSchemeActive(); scrollEl(el, 'start'); return; }
+  }
+  S.mode = 'preview'; $('#btnMode').textContent = 'Diff'; S.shown = null;
+  openFile(scheme.rootPath, { hash: '#' + skey, setTrail: [] });
+}
+
+function openSchemeSub(p) {
+  const scheme = S.scheme;
+  if (!p) return;
+  if (S.path && S.path.toLowerCase() === p.toLowerCase()) return;
+  const node = scheme && scheme.byPath ? scheme.byPath.get(p.toLowerCase()) : null;
+  const root = scheme ? scheme.rootPath : null;
+  const sameRootView = !!(root && S.path && S.path.toLowerCase() === root.toLowerCase());
+  const rootSection = { section: node ? node.parentTitle || '' : '', sectionHash: node && node.parentSkey ? '#' + node.parentSkey : '' };
+  const opts = {
+    lineStart: node && node.lineStart != null ? node.lineStart : undefined,
+    lineEnd: node && node.lineEnd != null ? node.lineEnd : undefined,
+    hash: node && node.hash ? node.hash : undefined,
+  };
+  if (root) {
+    let trail;
+    if (sameRootView) {
+      trail = [{ path: root, name: baseName(root), section: rootSection.section, sectionHash: rootSection.sectionHash, scrollTop: $('#main').scrollTop }];
+    } else {
+      trail = S.trail.map(x => ({ ...x }));
+      if (!trail.length) trail = [{ path: root, name: baseName(root), section: rootSection.section, sectionHash: rootSection.sectionHash, scrollTop: 0 }];
+      else if (trail.length === 1 && trail[0].path.toLowerCase() === root.toLowerCase()) {
+        trail[0] = { ...trail[0], section: rootSection.section, sectionHash: rootSection.sectionHash };
+      }
+    }
+    openFile(p, { ...opts, setTrail: trail });
+  } else {
+    openFile(p, opts);
+  }
+}
+
+function currentSchemeItem() {
+  const scheme = S.scheme;
+  if (!scheme || !S.path || !scheme.flat || !scheme.flat.length) return null;
+  const curKey = S.path.toLowerCase();
+  if (scheme.rootIsMd && curKey === scheme.rootPath.toLowerCase()) {
+    const secs = (scheme.sectionsDocOrder && scheme.sectionsDocOrder.length) ? scheme.sectionsDocOrder : scheme.sections;
+    const sk = S.activeSec || (secs[0] && secs[0].skey);
+    return (secs || []).find(n => n.skey === sk) || (secs && secs[0]) || null;
+  }
+  return (scheme.byPath && scheme.byPath.get(curKey)) || null;
+}
+
 function markDoneAndNext() {
   if (!S.path) return;
-  const curName = S.path.split(/[\\/]/).pop();
-  setDone(S.path, true);
-  setAck(S.path, S.latest);
-  const next = nextUndoneInScheme();
+  const scheme = S.scheme;
+  if (!scheme || !scheme.flat || !scheme.flat.length) {
+    setDone(S.path, true); setAck(S.path, S.latest);
+    renderSchemeOutline();
+    refreshFiles();
+    toast('已标为已落地 ✓');
+    return;
+  }
+  const cur = currentSchemeItem();
+  if (!cur) { toast('当前文档不在方案大纲内'); return; }
+  const curName = schemeNodeName(cur);
+  const curIdx = scheme.flat.indexOf(cur);
+  if (cur.type === 'section') setSecDone(scheme.rootPath, cur.skey, true);
+  else {
+    setDone(cur.path, true);
+    if (cur.path.toLowerCase() === S.path.toLowerCase()) setAck(cur.path, S.latest);
+    else { const f = fileEntry(cur.path); if (f) setAck(cur.path, f.v); }
+  }
+  applyHeadingSkeys();
+  renderSchemeOutline();
   refreshFiles();
-  if (!next) { toast('本方案子文件已全部落地 🎉', 3000); return; }
-  const isTopDoc = S.trail.length && next.path.toLowerCase() === S.trail[0].path.toLowerCase();
-  openFile(next.path, { keepTrail: S.trail.length > 0 && !isTopDoc });
-  toast(`已落地：${curName} → 下一个：${next.name}`);
-}
-
-function renderCodeSidebar() {
-  const list = getSchemeFiles();
-  if (!list.length) { $('#toc').innerHTML = '<div class="muted">代码文件无大纲</div>'; return; }
-  const rootName = S.trail.length ? S.trail[0].name : '相关文件';
-  $('#toc').innerHTML = renderFileTreeHtml(list, rootName);
-}
-
-async function discoverLinkedFiles() {
-  if (!S.path || !S.isMd) return;
-  const key = S.path.toLowerCase() + '@' + S.showV;
-  if (S.discovered.has(key)) return;
-  S.discovered.add(key);
-  const hrefs = [...new Set($$('#doc a[href]')
-    .map(a => (a.getAttribute('href') || '').trim())
-    .filter(h => h && !h.startsWith('#') && !/^(https?:|mailto:|tel:|javascript:)/i.test(h)))];
-  if (!hrefs.length) return;
-  try {
-    const r = await fetch('/api/resolveBatch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ base: S.path, hrefs }),
-    });
-    if (!r.ok) return;
-    const j = await r.json();
-    if (j.files) {
-      S.files = j.files;
-      renderFilesPane();
-      if (!S.isMd) renderCodeSidebar();
+  let next = null;
+  if (curIdx >= 0) {
+    for (let step = 1; step <= scheme.flat.length; step++) {
+      const n = scheme.flat[(curIdx + step + scheme.flat.length) % scheme.flat.length];
+      if (n === cur) continue;
+      if (!schemeNodeDone(scheme, n)) { next = n; break; }
     }
-  } catch { }
+  }
+  if (!next) { toast('本方案已全部落地 🎉', 3000); return; }
+  if (next.type === 'section') {
+    toast(`已落地：${curName} → ${next.title}`);
+    openSchemeSection(next.skey);
+  } else {
+    toast(`已落地：${curName} → ${next.name}`);
+    openSchemeSub(next.path);
+  }
+}
+
+function clearSchemeMarks() {
+  const scheme = S.scheme;
+  const root = scheme ? scheme.rootPath : (S.schemeRoot || S.path);
+  let n = 0;
+  if (root) {
+    const prefix = String(root).toLowerCase() + '::';
+    for (const k of Object.keys(secDoneMap)) if (k.startsWith(prefix)) { delete secDoneMap[k]; n++; }
+    if (n) saveSecDone();
+  }
+  const paths = new Set();
+  if (root) paths.add(root);
+  if (scheme && scheme.flat) for (const x of scheme.flat) if (x.type === 'file') paths.add(x.path);
+  if (S.path) paths.add(S.path);
+  n += clearDoneFor([...paths]);
+  return n;
+}
+
+async function refreshSchemeOutline() {
+  const seq = ++schemeSeq;
+  const rootPath = S.schemeRoot;
+  if (!rootPath || !isMdName(rootPath)) {
+    const p = rootPath || S.path;
+    S.scheme = p ? fallbackSchemeForFile(p) : null;
+    S.activeSec = null;
+    renderSchemeOutline();
+    if (S.scheme) $('#btnDoneNext').disabled = false;
+    return;
+  }
+  let rootText = '';
+  const sameDisplay = S.path && S.path.toLowerCase() === rootPath.toLowerCase() && S.isMd && S.mode !== 'diff' && S.shown && S.shown.path.toLowerCase() === rootPath.toLowerCase();
+  if (sameDisplay) rootText = S.shown.text;
+  else {
+    try {
+      const j = await api(`/api/file?path=${enc(rootPath)}`);
+      if (seq !== schemeSeq) return;
+      rootText = j.content;
+    } catch { return; }
+  }
+  const parsed = parseSchemeMarkdown(rootText, rootPath);
+  let resolvedFiles = null;
+  if (parsed.hrefs.length) {
+    try {
+      const r = await fetch('/api/resolveBatch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ base: rootPath, hrefs: parsed.hrefs }),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        if (seq !== schemeSeq) return;
+        if (Array.isArray(j.files)) { S.files = j.files; resolvedFiles = j.files; }
+        attachResolvedLinks(parsed, j.results || []);
+      }
+    } catch { }
+  }
+  if (seq !== schemeSeq) return;
+  const scheme = finalizeScheme(rootPath, true, parsed);
+  S.scheme = scheme;
+  if (resolvedFiles) renderFilesPane();
+  if (S.path && S.isMd && S.mode !== 'diff' && S.path.toLowerCase() === rootPath.toLowerCase()) {
+    if (!scheme.sectionsDocOrder.some(n => n.skey === S.activeSec)) S.activeSec = scheme.sectionsDocOrder[0]?.skey || null;
+  }
+  applyHeadingSkeys();
+  renderSchemeOutline();
+  $('#btnDoneNext').disabled = false;
 }
 
 function renderFilesPane(targets) {
+  if (targets) S.targets = targets;
   const box = $('#files');
-  const tg = targets && targets.length ? `<div class="muted small">监视中：${targets.map(t => esc(t)).join('<br>')}</div>` : '';
-  box.innerHTML = tg + renderFileTreeHtml(S.files, '文件层级');
-  const n = S.files.filter(f => f.path !== S.path && isUnseen(f)).length;
-  $('#filesBadge').textContent = n ? n : '';
+  const tg = S.targets && S.targets.length ? `<div class="muted small">监视中：${S.targets.map(t => esc(t)).join('<br>')}</div>` : '';
+  box.innerHTML = tg + renderFileTreeHtml(mainFiles(), '文件层级');
+  updateFilesBadge();
 }
 
 async function refreshFiles() {
@@ -662,7 +1017,7 @@ async function refreshFiles() {
     const st = await api('/api/state');
     S.files = st.files;
     renderFilesPane(st.targets);
-    if (!S.isMd) renderCodeSidebar();
+    if (S.scheme) renderSchemeOutline();
   } catch { }
 }
 
@@ -681,6 +1036,14 @@ function resolveBase() {
   return Math.min(Number(S.baseSel), S.showV);
 }
 
+function resolveSchemeRoot(path, mdFile) {
+  if (!path) return null;
+  if (S.trail.length) return S.trail[0].path;
+  if (mdFile) return path;
+  const mapped = getSchemeRootMap(path);
+  return mapped || null;
+}
+
 async function load() {
   if (!S.path) return welcome();
   if (S.loading) { S.again = true; return S.loading; }
@@ -688,6 +1051,18 @@ async function load() {
     try {
       const meta = await api(`/api/file?path=${enc(S.path)}`);
       S.path = meta.path; S.isMd = meta.isMd !== false; S.ext = meta.ext || '.md';
+      const schemeRoot = resolveSchemeRoot(meta.path, S.isMd);
+      if (schemeRoot && schemeRoot.toLowerCase() !== meta.path.toLowerCase()) {
+        if (!S.trail.length) S.trail = [{ path: schemeRoot, name: baseName(schemeRoot), section: '', sectionHash: '', scrollTop: 0 }];
+        setSchemeRootMap(meta.path, schemeRoot);
+      }
+      S.schemeRoot = schemeRoot;
+      const schemeKey = String(schemeRoot || meta.path || '').toLowerCase();
+      if (!S.scheme || String(S.scheme.rootPath || '').toLowerCase() !== schemeKey) {
+        S.scheme = null;
+        S.activeSec = null;
+        $('#toc').innerHTML = '<div class="muted">加载大纲…</div>';
+      }
       markVisited(meta.path);
       S.versions = meta.versions; S.latest = meta.latest;
       S.cache.set(meta.path.toLowerCase() + '@' + meta.v, meta.content);
@@ -709,6 +1084,7 @@ async function load() {
       renderBreadcrumbs();
       document.title = (r.n ? `● ${r.n} · ` : '') + meta.name;
       if (S.cur >= S.changes.length) S.cur = -1;
+      await refreshSchemeOutline();
       refreshFiles();
       if (S.pendingNav) {
         const nav = S.pendingNav;
@@ -775,7 +1151,7 @@ function openFile(p, navOpts = {}) {
     S.trail = [];
   }
   S.path = p; S.follow = true; S.baseSel = 'ack'; S.shown = null; S.cur = -1;
-  $('#btnDoneNext').disabled = false;
+  $('#btnDoneNext').disabled = true;
   S.pendingNav = (navOpts.hash || navOpts.lineStart != null || navOpts.scrollTop != null)
     ? { hash: navOpts.hash, lineStart: navOpts.lineStart, lineEnd: navOpts.lineEnd, scrollTop: navOpts.scrollTop }
     : null;
@@ -831,8 +1207,9 @@ function connect() {
         load().then(r => toast(`v${m.v} 已更新 · +${m.added || 0} −${m.removed || 0} 行` + (r && r.fresh ? ` · ${r.fresh} 块新变化` : '')));
       } else {
         refreshFiles();
+        if (S.schemeRoot && m.path.toLowerCase() === S.schemeRoot.toLowerCase()) refreshSchemeOutline();
         if (opt.autoSwitch || !S.path) openFile(m.path);
-        else toast(`${m.path.split(/[\\/]/).pop()} 有更新（在「文件」里查看）`);
+        else toast(`${m.path.split(/[\\/]/).pop()} 有更新（在大纲/文件里查看）`);
       }
     } else if (m.type === 'open') {
       if (m.path) openFile(m.path);
@@ -847,7 +1224,7 @@ async function init2() {
   const q = new URLSearchParams(location.search).get('path');
   if (q) return openPath(q);
   await refreshFiles();
-  const first = S.files.find(f => f.explicit) || S.files[0];
+  const first = mainFiles().find(f => f.explicit) || mainFiles()[0] || S.files[0];
   if (first) openFile(first.path); else welcome();
 }
 
@@ -879,7 +1256,9 @@ $('#menu').addEventListener('click', async e => {
   if (a === 'vscode' && S.path) api('/api/vscode?path=' + enc(S.path));
   if (a === 'copyAll' && S.path) { await navigator.clipboard.writeText(await getText(S.path, S.showV)); toast('已复制全文'); }
   if (a === 'clearDone') {
-    const n = clearDoneFor(getSchemeFiles().map(f => f.path));
+    const n = clearSchemeMarks();
+    applyHeadingSkeys();
+    renderSchemeOutline();
     refreshFiles();
     toast(n ? `已清空本方案 ${n} 个完成标记` : '本方案没有完成标记');
   }
@@ -892,13 +1271,7 @@ $$('.tabs button').forEach(b => b.onclick = () => {
   $('#toc').hidden = b.dataset.tab !== 'toc'; $('#files').hidden = b.dataset.tab !== 'files';
   if (b.dataset.tab === 'files') refreshFiles();
 });
-function handleTreeClick(e, keepTrailIfSub) {
-  const stat = e.target.closest('[data-done-toggle]');
-  if (stat && stat.closest('.file')) {
-    e.preventDefault(); e.stopPropagation();
-    toggleDoneFromTree(stat.closest('.file').dataset.path);
-    return;
-  }
+$('#files').addEventListener('click', e => {
   const dirH = e.target.closest('.fdir-h');
   if (dirH) {
     const dir = dirH.closest('.fdir');
@@ -907,18 +1280,17 @@ function handleTreeClick(e, keepTrailIfSub) {
     return;
   }
   const a = e.target.closest('.file');
-  if (a) {
-    const p = a.dataset.path;
-    const isTopDoc = S.trail.length && p.toLowerCase() === S.trail[0].path.toLowerCase();
-    openFile(p, { keepTrail: keepTrailIfSub && !isTopDoc && S.trail.length > 0 });
-  }
-}
-$('#files').addEventListener('click', e => handleTreeClick(e, true));
+  if (a) openFile(a.dataset.path);
+});
 $('#toc').addEventListener('click', e => {
-  if (e.target.closest('.fdir-h') || e.target.closest('.file')) { handleTreeClick(e, true); return; }
-  const a = e.target.closest('a[data-hid]'); if (!a) return; e.preventDefault();
-  const h = $(`#doc [data-hid="${a.dataset.hid}"]`);
-  if (h) scrollEl(h, 'start');
+  const secChk = e.target.closest('[data-sec-toggle]');
+  if (secChk) { e.preventDefault(); e.stopPropagation(); toggleSchemeSection(secChk.dataset.skey); return; }
+  const subChk = e.target.closest('[data-sub-toggle]');
+  if (subChk) { e.preventDefault(); e.stopPropagation(); toggleSchemeSub(subChk.dataset.path); return; }
+  const secLink = e.target.closest('[data-sec-link]');
+  if (secLink) { e.preventDefault(); openSchemeSection(secLink.dataset.skey); return; }
+  const subLink = e.target.closest('[data-sub-link]');
+  if (subLink) { e.preventDefault(); openSchemeSub(subLink.dataset.path); return; }
 });
 $('#fpath').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
@@ -938,6 +1310,8 @@ $('#main').addEventListener('scroll', () => { cancelAnimationFrame(spy._r); spy.
 
 $('#doc').addEventListener('click', async e => {
   const t = e.target;
+  const secChk = t.closest('.hchk[data-sec-toggle]');
+  if (secChk) { e.preventDefault(); e.stopPropagation(); toggleSchemeSection(secChk.dataset.skey); return; }
   const link = t.closest('a[href]');
   if (link && !t.closest('button')) {
     const href = (link.getAttribute('href') || '').trim();
