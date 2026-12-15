@@ -38,6 +38,33 @@ function markVisited(p) {
   try { sessionStorage.setItem(visKey(), JSON.stringify([...s])); } catch { }
 }
 const isVisited = p => p && getVisitedSet().has(p.toLowerCase());
+
+// 「已落地」标记：localStorage 持久化，key = 小写规范化路径，value = 时间戳
+const DONE_KEY = 'mdw:done';
+function loadDoneMap() {
+  try {
+    const v = JSON.parse(localStorage.getItem(DONE_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+const doneMap = loadDoneMap();
+const doneKey = p => String(p || '').toLowerCase();
+const isDone = p => { const k = doneKey(p); return !!k && Object.prototype.hasOwnProperty.call(doneMap, k); };
+function saveDone() { try { localStorage.setItem(DONE_KEY, JSON.stringify(doneMap)); } catch { } }
+function setDone(p, on) {
+  const k = doneKey(p); if (!k) return;
+  if (on) doneMap[k] = Date.now(); else delete doneMap[k];
+  saveDone();
+}
+function clearDoneFor(paths) {
+  let n = 0;
+  for (const p of paths || []) {
+    const k = doneKey(p);
+    if (k && Object.prototype.hasOwnProperty.call(doneMap, k)) { delete doneMap[k]; n++; }
+  }
+  if (n) saveDone();
+  return n;
+}
 const hhmmss = t => new Date(t).toTimeString().slice(0, 8);
 function ago(t) {
   const s = (Date.now() - t) / 1000;
@@ -470,29 +497,36 @@ function buildFileTree(entries) {
 }
 
 function countTree(node) {
-  let total = node.items.length, visited = 0;
-  for (const f of node.items) if (isVisited(f.path)) visited++;
-  for (const d of node.dirs.values()) { const c = countTree(d); total += c.total; visited += c.visited; }
-  return { total, visited };
+  let total = node.items.length, visited = 0, done = 0;
+  for (const f of node.items) { if (isVisited(f.path)) visited++; if (isDone(f.path)) done++; }
+  for (const d of node.dirs.values()) { const c = countTree(d); total += c.total; visited += c.visited; done += c.done; }
+  return { total, visited, done };
 }
+
+const sortTreeFiles = (a, b) => {
+  const am = /\.md$/i.test(a.name) ? 0 : 1, bm = /\.md$/i.test(b.name) ? 0 : 1;
+  return am !== bm ? am - bm : a.name.localeCompare(b.name, 'zh-CN');
+};
+const sortTreeDirs = (a, b) => a.name.localeCompare(b.name, 'zh-CN');
 
 function renderTreeNode(node, depth) {
   const html = [];
-  const filesSorted = [...node.items].sort((a, b) => {
-    const am = /\.md$/i.test(a.name) ? 0 : 1, bm = /\.md$/i.test(b.name) ? 0 : 1;
-    return am !== bm ? am - bm : a.name.localeCompare(b.name, 'zh-CN');
-  });
+  const filesSorted = [...node.items].sort(sortTreeFiles);
   for (const f of filesSorted) {
     const active = S.path && f.path.toLowerCase() === S.path.toLowerCase();
     const vis = isVisited(f.path);
-    const ack = getAck(f.path);
-    const unseen = ack != null ? f.v > ack : f.v > 1;
-    const icon = unseen ? '<i class="nb"></i>' : (vis ? '<span class="fchk">✓</span>' : '');
+    const unseen = isUnseen(f);
+    const done = isDone(f.path);
+    let icon;
+    if (unseen) icon = '<i class="nb fstat" data-done-toggle="1" title="有未读变动 · 点击标为已落地"></i>';
+    else if (done) icon = '<span class="fchk done fstat" data-done-toggle="1" title="已落地 · 点击取消">☑</span>';
+    else if (vis) icon = '<span class="fchk seen fstat" data-done-toggle="1" title="仅浏览过 · 点击标为已落地">○</span>';
+    else icon = '<span class="fchk todo fstat" data-done-toggle="1" title="未读 · 点击标为已落地">☐</span>';
     const ver = f.v > 1 ? `v${f.v}` : '';
     html.push(`<a class="file${active ? ' on' : ''}" data-path="${esc(f.path)}" title="${esc(f.path)}">
       ${icon}<span class="fn">${esc(f.name)}</span>${ver ? `<span class="fm">${ver}</span>` : ''}</a>`);
   }
-  const dirsSorted = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  const dirsSorted = [...node.dirs.values()].sort(sortTreeDirs);
   for (const d of dirsSorted) {
     const c = countTree(d);
     const key = d.dirPath.toLowerCase();
@@ -500,7 +534,7 @@ function renderTreeNode(node, depth) {
     const st = S.dirState.get(key);
     const open = st ? st === 'open' : (hasActive || (depth === 0 && dirsSorted.length <= 4));
     html.push(`<div class="fdir${open ? '' : ' closed'}" data-dir="${esc(key)}">
-      <div class="fdir-h" title="${esc(d.dirPath)}"><span class="arr">▾</span><span class="dname">📁 ${esc(d.name)}</span><span class="dcnt">${c.visited}/${c.total}</span></div>
+      <div class="fdir-h" title="${esc(d.dirPath)}"><span class="arr">▾</span><span class="dname">📁 ${esc(d.name)}</span><span class="dcnt${c.total && c.done === c.total ? ' all' : ''}" title="已落地 ${c.done}/${c.total} · 已看 ${c.visited}/${c.total}">${c.done}/${c.total}</span></div>
       <div class="fdir-c">${renderTreeNode(d, depth + 1)}</div>
     </div>`);
   }
@@ -512,7 +546,7 @@ function renderFileTreeHtml(entries, headerText) {
   if (!root) return '<div class="muted">还没有文件</div>';
   const c = countTree(root);
   const label = headerText || pathSegs(root.dirPath).pop() || root.name;
-  return `<div class="tree-hdr"><span title="${esc(root.dirPath)}">📂 ${esc(label)}</span><span>已看 ${c.visited}/${c.total}</span></div>` +
+  return `<div class="tree-hdr"><span title="${esc(root.dirPath)}">📂 ${esc(label)}</span><span title="已落地 ${c.done}/${c.total} · 已看 ${c.visited}/${c.total}">已落地 ${c.done}/${c.total}</span></div>` +
     `<div class="ftree">${renderTreeNode(root, 0)}</div>`;
 }
 
@@ -523,6 +557,64 @@ function getSchemeFiles() {
   const baseDir = dirOf(rootFile).toLowerCase();
   const sub = S.files.filter(f => f.path.toLowerCase().startsWith(baseDir + '\\') || f.path.toLowerCase().startsWith(baseDir + '/'));
   return sub.length >= 2 ? sub : S.files;
+}
+
+function fileEntry(p) {
+  const k = doneKey(p);
+  return S.files.find(f => f.path.toLowerCase() === k) || null;
+}
+function isUnseen(f) {
+  const ack = getAck(f.path);
+  return ack != null ? f.v > ack : f.v > 1;
+}
+
+// 目录树顺序（与 renderTreeNode 一致）：文件先按 .md 优先、名称排序，再按目录名深度优先
+function collectTreeOrder(node, out) {
+  [...node.items].sort(sortTreeFiles).forEach(f => out.push(f));
+  [...node.dirs.values()].sort(sortTreeDirs).forEach(d => collectTreeOrder(d, out));
+  return out;
+}
+function schemeFilesOrdered() {
+  const list = getSchemeFiles();
+  if (!list.length) return [];
+  const root = buildFileTree(list);
+  return root ? collectTreeOrder(root, []) : list;
+}
+function nextUndoneInScheme() {
+  const list = schemeFilesOrdered();
+  if (!list.length) return null;
+  const curKey = S.path ? S.path.toLowerCase() : '';
+  const idx = list.findIndex(f => f.path.toLowerCase() === curKey);
+  for (let step = 1; step <= list.length; step++) {
+    const f = list[(idx + step + list.length) % list.length];
+    if (f.path.toLowerCase() === curKey) continue;
+    if (!isDone(f.path)) return f;
+  }
+  return null;
+}
+
+// 点击树里的状态图标：只切换 done，不打开文件；标为已落地时顺带把最新版本记为已阅以消除红点
+function toggleDoneFromTree(p) {
+  const f = fileEntry(p);
+  const unseen = f ? isUnseen(f) : false;
+  const on = unseen ? true : !isDone(p);
+  setDone(p, on);
+  if (on && f) setAck(p, f.v);
+  refreshFiles();
+  toast(on ? '已标为已落地 ✓' : '已取消落地标记');
+}
+
+function markDoneAndNext() {
+  if (!S.path) return;
+  const curName = S.path.split(/[\\/]/).pop();
+  setDone(S.path, true);
+  setAck(S.path, S.latest);
+  const next = nextUndoneInScheme();
+  refreshFiles();
+  if (!next) { toast('本方案子文件已全部落地 🎉', 3000); return; }
+  const isTopDoc = S.trail.length && next.path.toLowerCase() === S.trail[0].path.toLowerCase();
+  openFile(next.path, { keepTrail: S.trail.length > 0 && !isTopDoc });
+  toast(`已落地：${curName} → 下一个：${next.name}`);
 }
 
 function renderCodeSidebar() {
@@ -561,7 +653,7 @@ function renderFilesPane(targets) {
   const box = $('#files');
   const tg = targets && targets.length ? `<div class="muted small">监视中：${targets.map(t => esc(t)).join('<br>')}</div>` : '';
   box.innerHTML = tg + renderFileTreeHtml(S.files, '文件层级');
-  const n = S.files.filter(f => f.path !== S.path && (getAck(f.path) != null ? f.v > getAck(f.path) : f.v > 1)).length;
+  const n = S.files.filter(f => f.path !== S.path && isUnseen(f)).length;
   $('#filesBadge').textContent = n ? n : '';
 }
 
@@ -683,6 +775,7 @@ function openFile(p, navOpts = {}) {
     S.trail = [];
   }
   S.path = p; S.follow = true; S.baseSel = 'ack'; S.shown = null; S.cur = -1;
+  $('#btnDoneNext').disabled = false;
   S.pendingNav = (navOpts.hash || navOpts.lineStart != null || navOpts.scrollTop != null)
     ? { hash: navOpts.hash, lineStart: navOpts.lineStart, lineEnd: navOpts.lineEnd, scrollTop: navOpts.scrollTop }
     : null;
@@ -700,6 +793,7 @@ async function openPath(p) {
 }
 
 function welcome() {
+  $('#btnDoneNext').disabled = true;
   $('#doc').className = 'md';
   $('#doc').innerHTML = `<div class="welcome"><h1>MD 实时监视器</h1>
   <p>在左上角输入框粘贴一个 <code>.md</code> 文件或文件夹路径回车即可开始监视。</p>
@@ -772,6 +866,7 @@ $('#btnTheme').onclick = () => { opt.theme = opt.theme === 'dark' ? 'light' : 'd
 $('#btnPrev').onclick = () => go(-1);
 $('#btnNext').onclick = () => go(1);
 $('#btnAck').onclick = ack;
+$('#btnDoneNext').onclick = markDoneAndNext;
 $('#btnMode').onclick = () => { S.mode = S.mode === 'diff' ? 'preview' : 'diff'; $('#btnMode').textContent = S.mode === 'diff' ? '预览' : 'Diff'; S.shown = null; S.cur = -1; load(); };
 $('#selShow').onchange = e => { const v = Number(e.target.value); S.follow = v === S.latest; S.showV = v; S.shown = null; load(); };
 $('#selBase').onchange = e => { S.baseSel = e.target.value; S.shown = null; load(); };
@@ -783,6 +878,11 @@ $('#menu').addEventListener('click', async e => {
   if (a === 'reveal' && S.path) api('/api/reveal?path=' + enc(S.path));
   if (a === 'vscode' && S.path) api('/api/vscode?path=' + enc(S.path));
   if (a === 'copyAll' && S.path) { await navigator.clipboard.writeText(await getText(S.path, S.showV)); toast('已复制全文'); }
+  if (a === 'clearDone') {
+    const n = clearDoneFor(getSchemeFiles().map(f => f.path));
+    refreshFiles();
+    toast(n ? `已清空本方案 ${n} 个完成标记` : '本方案没有完成标记');
+  }
   if (a === 'quit' && confirm('退出后台服务？（版本历史会清空）')) { await api('/api/quit').catch(() => { }); document.body.innerHTML = '<p style="padding:40px">服务已退出，可以关闭此窗口。</p>'; }
   $('#menu').hidden = true;
 });
@@ -793,6 +893,12 @@ $$('.tabs button').forEach(b => b.onclick = () => {
   if (b.dataset.tab === 'files') refreshFiles();
 });
 function handleTreeClick(e, keepTrailIfSub) {
+  const stat = e.target.closest('[data-done-toggle]');
+  if (stat && stat.closest('.file')) {
+    e.preventDefault(); e.stopPropagation();
+    toggleDoneFromTree(stat.closest('.file').dataset.path);
+    return;
+  }
   const dirH = e.target.closest('.fdir-h');
   if (dirH) {
     const dir = dirH.closest('.fdir');
@@ -906,7 +1012,9 @@ $('#doc').addEventListener('click', async e => {
 
 document.addEventListener('keydown', e => {
   if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); goBack(); return; }
+  if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); markDoneAndNext(); return; }
   if (e.target.matches('input,select,textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.shiftKey && e.key === 'Enter') { e.preventDefault(); markDoneAndNext(); return; }
   const k = e.key.toLowerCase();
   if (k === 'j' || k === 'n') go(1);
   else if (k === 'k' || k === 'p') go(-1);
