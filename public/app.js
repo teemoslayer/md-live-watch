@@ -15,9 +15,11 @@ const S = {
   changes: [], cur: -1, files: [], loading: null, again: false,
   navBack: [], trail: [], pendingNav: null, dirState: new Map(),
   scheme: null, schemeRoot: null, activeSec: null, targets: [],
+  fileFilter: '', lineSel: null, savedBase: null, savedTime: 0, autoSaved: false, coCollapsed: false,
 };
 let codeStore = [];
 const oldRawStore = new Map();
+let diffFilesStore = [];
 
 // ---------- 工具 ----------
 async function api(p) {
@@ -114,6 +116,97 @@ function toast(msg, ms = 2200) {
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('on'), ms);
 }
 
+async function copyText(txt) {
+  try { await navigator.clipboard.writeText(txt); return true; }
+  catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt; ta.style.position = 'fixed'; ta.style.left = '-9999px'; ta.style.top = '0';
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove(); return ok;
+    } catch { return false; }
+  }
+}
+
+// ---------- P4：已阅基线跨会话快照（localStorage，LRU 30 篇 / 单篇 <= 200KB） ----------
+const SNAP_KEY = 'mdw:ackSnap';
+function loadSnapMap() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SNAP_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+const snapMap = loadSnapMap();
+function persistSnapMap() {
+  for (let tries = 0; tries < 6; tries++) {
+    try { localStorage.setItem(SNAP_KEY, JSON.stringify(snapMap)); return; }
+    catch {
+      const keys = Object.keys(snapMap).sort((a, b) => (snapMap[a].time || 0) - (snapMap[b].time || 0));
+      if (!keys.length) return;
+      delete snapMap[keys[0]];
+    }
+  }
+}
+const getAckSnap = p => snapMap[String(p || '').toLowerCase()] || null;
+function saveAckSnap(p, text, v) {
+  const k = String(p || '').toLowerCase();
+  if (!k || typeof text !== 'string' || text.length > 200 * 1024) return;
+  snapMap[k] = { text, time: Date.now(), v: v || 1 };
+  const keys = Object.keys(snapMap);
+  if (keys.length > 30) {
+    keys.sort((a, b) => (snapMap[a].time || 0) - (snapMap[b].time || 0));
+    while (keys.length > 30) delete snapMap[keys.shift()];
+  }
+  persistSnapMap();
+}
+
+// ---------- P3：审查批注（localStorage，按文件路径分组） ----------
+const NOTES_KEY = 'mdw:notes';
+function loadNotesMap() {
+  try {
+    const v = JSON.parse(localStorage.getItem(NOTES_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+const notesMap = loadNotesMap();
+function saveNotes() { try { localStorage.setItem(NOTES_KEY, JSON.stringify(notesMap)); } catch { } }
+const notesFor = p => { const a = notesMap[String(p || '').toLowerCase()]; return Array.isArray(a) ? a : []; };
+function allNotes() {
+  const out = [];
+  for (const arr of Object.values(notesMap)) if (Array.isArray(arr)) out.push(...arr);
+  return out;
+}
+function addNote(note) {
+  const k = String(note.path || '').toLowerCase(); if (!k) return;
+  const n = { ...note, path: note.path, id: note.id || ('n_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7)), createdAt: Date.now(), updatedAt: Date.now() };
+  if (!Array.isArray(notesMap[k])) notesMap[k] = [];
+  notesMap[k].push(n);
+  saveNotes();
+  return n;
+}
+function findNoteById(id) {
+  for (const [k, arr] of Object.entries(notesMap)) {
+    if (!Array.isArray(arr)) continue;
+    const i = arr.findIndex(n => n.id === id);
+    if (i >= 0) return { key: k, arr, index: i, note: arr[i] };
+  }
+  return null;
+}
+function updateNoteById(id, text) {
+  const f = findNoteById(id); if (!f) return false;
+  f.note.note = text; f.note.updatedAt = Date.now(); saveNotes(); return true;
+}
+function deleteNoteById(id) {
+  const f = findNoteById(id); if (!f) return false;
+  f.arr.splice(f.index, 1);
+  if (!f.arr.length) delete notesMap[f.key];
+  saveNotes();
+  renderAllNotesUI();
+  toast('批注已删除');
+  return true;
+}
+
 // ---------- Markdown & 代码块 ----------
 function splitHtmlLines(html) {
   const lines = []; const stack = []; let cur = '';
@@ -166,7 +259,7 @@ function renderCode(text, info, oldText) {
   const lineCount = text.split('\n').length;
   const stat = oldText != null && (addN || delN) ? `<span class="cadd">+${addN}</span><span class="cdel">−${delN}</span>` : '';
   return `<div class="code${opt.lineNo ? '' : ' nono'}"><div class="code-h"><span class="lang">${esc(hl.lang)}</span><span class="cnt">${lineCount} 行</span>${stat}<span class="sp"></span>
-    <button class="cbtn fold">折叠</button><button class="cbtn copy" data-copy="${id}">复制</button></div>
+    <button class="cbtn fold">折叠</button><button class="cbtn copy-sel" hidden>复制选中 0 行</button><button class="cbtn add-note-sel" hidden>批注选中行</button><button class="cbtn copy" data-copy="${id}">复制</button></div>
     <pre class="hljs"><code>${rows.join('')}</code></pre></div>`;
 }
 
@@ -221,6 +314,7 @@ function mapPrev(prevText, nt) {
 // ---------- 渲染：预览模式 ----------
 function renderPreview(baseText, showText) {
   codeStore = []; oldRawStore.clear();
+  S.lineSel = null;
   const nt = lex(showText), ot = lex(baseText);
   const blocks = diffTokens(ot, nt);
   let prev = null;
@@ -247,6 +341,7 @@ function renderPreview(baseText, showText) {
   fixLinksAndAssets();
   runMermaid();
   buildToc();
+  enhanceMdNotes();
   S.changes = $$('#doc .chg');
   const freshEls = $$('#doc .fresh');
   if (opt.autoJump && freshEls.length && !S.pendingNav) { freshEls[0].scrollIntoView({ block: 'center' }); S.cur = S.changes.indexOf(freshEls[0]); }
@@ -257,6 +352,9 @@ function renderPreview(baseText, showText) {
 
 function renderCodeFile(meta, baseText, showText) {
   codeStore = []; oldRawStore.clear();
+  S.lineSel = null;
+  const ext = String(meta.ext || '').toLowerCase();
+  if (ext === '.diff' || ext === '.patch') return renderDiffFile(meta, showText);
   const extMap = { '.diff': 'diff', '.patch': 'diff', '.mjs': 'js', '.cjs': 'js', '.tsx': 'ts', '.jsx': 'js', '.htm': 'html', '.jsp': 'html', '.yml': 'yaml', '.ps1': 'powershell', '.sh': 'bash', '.bat': 'dos', '.cmd': 'dos', '.txt': '' };
   const lang = extMap[meta.ext] || (meta.ext ? meta.ext.slice(1) : 'text');
   const oldT = baseText !== showText ? baseText : null;
@@ -266,6 +364,98 @@ function renderCodeFile(meta, baseText, showText) {
   S.changes = $$('#doc .ln.add, #doc .ln.del');
   const addN = $$('#doc .ln.add').length, delN = $$('#doc .ln.del').length;
   return { n: S.changes.length, text: S.changes.length ? `${S.changes.length} 行改动 · +${addN} −${delN}` : '无改动', fresh: 0 };
+}
+
+function parseUnifiedDiff(text) {
+  const rawLines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const lines = rawLines;
+  const files = [];
+  let cur = null;
+  const newFile = () => { cur = { header: [], hunks: [] }; files.push(cur); };
+  const headerRe = /^(diff --git |index |--- |\+\+\+ |new file mode |deleted file mode |old mode |new mode |similarity index |dissimilarity index |rename from |rename to |Binary files )/;
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (l.startsWith('diff --git ')) { newFile(); cur.header.push(l); i++; continue; }
+    if (l.startsWith('@@ ')) {
+      if (!cur) newFile();
+      const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(l);
+      if (!m) { i++; continue; }
+      const hunk = { header: l, oldStart: +m[1], oldCount: m[2] == null ? 1 : +m[2], newStart: +m[3], newCount: m[4] == null ? 1 : +m[4], tail: m[5] || '', lines: [] };
+      cur.hunks.push(hunk);
+      i++;
+      let oldNo = hunk.oldStart, newNo = hunk.newStart, oRead = 0, nRead = 0;
+      while (i < lines.length) {
+        if (oRead >= hunk.oldCount && nRead >= hunk.newCount) break;
+        const ln = lines[i];
+        if (ln.startsWith('\\')) { hunk.lines.push({ type: 'note', text: ln }); i++; continue; }
+        if (ln.startsWith('+')) { hunk.lines.push({ type: 'add', newNo: newNo++, text: ln.slice(1) }); nRead++; }
+        else if (ln.startsWith('-')) { hunk.lines.push({ type: 'del', oldNo: oldNo++, text: ln.slice(1) }); oRead++; }
+        else if (ln.startsWith(' ')) { hunk.lines.push({ type: 'ctx', oldNo: oldNo++, newNo: newNo++, text: ln.slice(1) }); oRead++; nRead++; }
+        else if (ln === '') { hunk.lines.push({ type: 'ctx', oldNo: oldNo++, newNo: newNo++, text: '' }); oRead++; nRead++; }
+        else break;
+        i++;
+      }
+      continue;
+    }
+    if (headerRe.test(l)) {
+      if (!cur || cur.hunks.length) newFile();
+      cur.header.push(l); i++; continue;
+    }
+    if (l.startsWith('\\')) {
+      if (cur && cur.hunks.length) cur.hunks[cur.hunks.length - 1].lines.push({ type: 'note', text: l });
+      i++; continue;
+    }
+    i++;
+  }
+  return files.filter(f => f.hunks.length || f.header.length);
+}
+
+function diffNewTextForHunk(h) {
+  return (h.lines || []).filter(l => l.type === 'add' || l.type === 'ctx').map(l => l.text).join('\n');
+}
+function diffNewTextForFile(f) {
+  return (f.hunks || []).map(diffNewTextForHunk).join('\n');
+}
+function diffNewTextAll() {
+  return (diffFilesStore || []).map(diffNewTextForFile).join('\n');
+}
+
+function renderDiffFile(meta, showText) {
+  diffFilesStore = parseUnifiedDiff(showText);
+  const doc = $('#doc');
+  doc.className = 'md' + (opt.wide ? ' wide' : '');
+  let totalHunks = 0, addN = 0, delN = 0;
+  for (const f of diffFilesStore) for (const h of f.hunks) {
+    totalHunks++;
+    for (const l of h.lines) { if (l.type === 'add') addN++; else if (l.type === 'del') delN++; }
+  }
+  if (!diffFilesStore.length) {
+    doc.innerHTML = '<p class="empty">（空 diff 文件）</p>';
+    S.changes = [];
+    return { n: 0, text: '无改动', fresh: 0 };
+  }
+  let html = `<div class="code diffcode"><div class="code-h diff-toolbar"><span class="lang">${esc(String(meta.ext || '.diff').slice(1))}</span><span class="cnt">${diffFilesStore.length} 个文件 · ${totalHunks} 处 hunk</span><span class="cadd">+${addN}</span><span class="cdel">−${delN}</span><span class="sp"></span><button class="cbtn copy-sel" hidden>复制选中 0 行</button><button class="cbtn add-note-sel" hidden>批注选中行</button><button class="cbtn dcopy-all" data-diff-copy="all">复制改后代码（去 + / 删 -）</button></div><div class="du-body">`;
+  diffFilesStore.forEach((f, fi) => {
+    html += '<div class="du-file">';
+    if (f.header.length) html += `<div class="du-filehead">${f.header.map(l => `<div class="du-hline">${esc(l) || ' '}</div>`).join('')}</div>`;
+    f.hunks.forEach((h, hi) => {
+      html += `<div class="du-hunk"><div class="du-hunkbar"><span class="du-hinfo" title="${esc(h.header)}">${esc(h.header)}</span><span class="sp"></span><button class="cbtn dcopy-hunk" data-diff-copy="hunk" data-fi="${fi}" data-hi="${hi}">复制本 hunk 改后代码</button></div><div class="du-lines">`;
+      for (const l of h.lines) {
+        if (l.type === 'note') { html += `<div class="du-note">${esc(l.text)}</div>`; continue; }
+        const cls = l.type === 'add' ? 'add' : l.type === 'del' ? 'del' : 'ctx';
+        const sg = l.type === 'add' ? '+' : l.type === 'del' ? '-' : ' ';
+        html += `<div class="ln du-ln ${cls}" data-old="${l.oldNo == null ? '' : l.oldNo}" data-new="${l.newNo == null ? '' : l.newNo}"><span class="no du-old">${l.oldNo == null ? '' : l.oldNo}</span><span class="no du-new">${l.newNo == null ? '' : l.newNo}</span><span class="sg">${sg}</span><span class="tx">${esc(l.text) || ' '}</span></div>`;
+      }
+      html += '</div></div>';
+    });
+    html += '</div>';
+  });
+  html += '</div></div>';
+  doc.innerHTML = html;
+  S.changes = $$('#doc .ln.add, #doc .ln.del');
+  return { n: S.changes.length || totalHunks, text: `${diffFilesStore.length} 个文件 · ${totalHunks} 处 hunk · +${addN} −${delN} 行`, fresh: 0 };
 }
 
 function fixLinksAndAssets() {
@@ -312,6 +502,7 @@ function runMermaid() {
 
 // ---------- 渲染：红绿 Diff 模式 ----------
 function renderDiff(baseText, showText) {
+  S.lineSel = null;
   const parts = Diff.diffLines(baseText.endsWith('\n') ? baseText : baseText + '\n', showText.endsWith('\n') ? showText : showText + '\n');
   const rows = []; let o = 1, n = 1, hunks = 0, add = 0, del = 0;
   parts.forEach((p, idx) => {
@@ -586,6 +777,7 @@ const sortTreeDirs = (a, b) => a.name.localeCompare(b.name, 'zh-CN');
 
 function renderTreeNode(node, depth) {
   const html = [];
+  const filtering = !!String(S.fileFilter || '').trim();
   const filesSorted = [...node.items].sort(sortTreeFiles);
   for (const f of filesSorted) {
     const active = S.path && f.path.toLowerCase() === S.path.toLowerCase();
@@ -600,7 +792,7 @@ function renderTreeNode(node, depth) {
     const key = d.dirPath.toLowerCase();
     const hasActive = S.path && (S.path.toLowerCase().startsWith(key + '\\') || S.path.toLowerCase().startsWith(key + '/'));
     const st = S.dirState.get(key);
-    const open = st ? st === 'open' : (hasActive || (depth === 0 && dirsSorted.length <= 4));
+    const open = filtering ? true : (st ? st === 'open' : (hasActive || (depth === 0 && dirsSorted.length <= 4)));
     html.push(`<div class="fdir${open ? '' : ' closed'}" data-dir="${esc(key)}">
       <div class="fdir-h" title="${esc(d.dirPath)}"><span class="arr">▾</span><span class="dname">📁 ${esc(d.name)}</span>${c.unseen ? `<span class="dcnt unread" title="未读更新 ${c.unseen} 个">● ${c.unseen}</span>` : ''}</div>
       <div class="fdir-c">${renderTreeNode(d, depth + 1)}</div>
@@ -610,11 +802,15 @@ function renderTreeNode(node, depth) {
 }
 
 function renderFileTreeHtml(entries, headerText) {
-  const root = buildFileTree(entries);
-  if (!root) return '<div class="muted">还没有文件</div>';
+  const q = String(S.fileFilter || '').trim().toLowerCase();
+  const filtering = !!q;
+  const list = filtering ? entries.filter(e => String(e.name || '').toLowerCase().includes(q)) : entries;
+  const root = buildFileTree(list);
+  if (!root) return filtering ? '<div class="muted">没有匹配文件</div>' : '<div class="muted">还没有文件</div>';
   const c = countTreeUnseen(root);
   const label = headerText || pathSegs(root.dirPath).pop() || root.name;
-  return `<div class="tree-hdr"><span title="${esc(root.dirPath)}">📂 ${esc(label)}</span><span class="tree-stat" title="未读更新文件数">${c.unseen ? `未读 ${c.unseen}` : ''}</span></div>` +
+  const stat = filtering ? `匹配 ${list.length}` : (c.unseen ? `未读 ${c.unseen}` : '');
+  return `<div class="tree-hdr"><span title="${esc(root.dirPath)}">📂 ${esc(label)}</span><span class="tree-stat" title="未读更新文件数">${stat}</span></div>` +
     `<div class="ftree">${renderTreeNode(root, 0)}</div>`;
 }
 
@@ -632,6 +828,402 @@ function updateFilesBadge() {
   const cur = S.path ? S.path.toLowerCase() : '';
   const n = mainFiles().filter(f => f.path.toLowerCase() !== cur && isUnseen(f)).length;
   $('#filesBadge').textContent = n ? String(n) : '';
+}
+
+// ---------- P2：代码行号框选复制 ----------
+function codeSelectableLines(block) {
+  if (!block) return [];
+  return [...block.querySelectorAll('.ln')].filter(l => !l.classList.contains('del') && !l.closest('[hidden]') && l.offsetParent !== null);
+}
+
+function clearLineSelection(block) {
+  const sel = S.lineSel;
+  if (!sel) return;
+  if (block && sel.block !== block) return;
+  try {
+    sel.block.querySelectorAll('.ln.sel').forEach(el => el.classList.remove('sel'));
+    const b = sel.block.querySelector('.copy-sel');
+    if (b) { b.hidden = true; b.textContent = '复制选中 0 行'; }
+    const a = sel.block.querySelector('.add-note-sel');
+    if (a) a.hidden = true;
+  } catch { }
+  S.lineSel = null;
+}
+
+function applyLineSelection(block, anchor, end) {
+  const lines = codeSelectableLines(block);
+  if (!lines.length) return;
+  const lo = Math.min(anchor, end), hi = Math.max(anchor, end);
+  block.querySelectorAll('.ln.sel').forEach(el => el.classList.remove('sel'));
+  for (let i = lo; i <= hi; i++) lines[i]?.classList.add('sel');
+  S.lineSel = { block, anchor, start: lo, end: hi, count: hi - lo + 1 };
+  const cb = block.querySelector('.copy-sel');
+  if (cb) { cb.hidden = false; cb.textContent = `复制选中 ${S.lineSel.count} 行`; }
+  const an = block.querySelector('.add-note-sel');
+  if (an) an.hidden = false;
+}
+
+function handleLineNoClick(noEl, e) {
+  const ln = noEl && noEl.closest('.ln');
+  const block = ln && ln.closest('.code');
+  if (!ln || !block || ln.classList.contains('del')) return;
+  e.preventDefault(); e.stopPropagation();
+  const lines = codeSelectableLines(block);
+  const idx = lines.indexOf(ln);
+  if (idx < 0) return;
+  if (S.lineSel && S.lineSel.block !== block) clearLineSelection();
+  if (e.shiftKey && S.lineSel) applyLineSelection(block, S.lineSel.anchor, idx);
+  else applyLineSelection(block, idx, idx);
+}
+
+function lineNoOf(ln) {
+  if (!ln) return null;
+  const no = ln.querySelector('.du-new') || ln.querySelector('.no');
+  if (!no) return null;
+  const t = (no.textContent || '').trim();
+  if (!t || t === '−' || t === '-') return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+function selectedLinesText(sel) {
+  if (!sel) return '';
+  const lines = codeSelectableLines(sel.block);
+  return lines.slice(sel.start, sel.end + 1).map(l => l.querySelector('.tx')?.textContent ?? '').join('\n');
+}
+
+// ---------- P3：审查批注汇总 ----------
+function currentHeadingFor(el) {
+  if (!el || !document.contains(el)) return '';
+  const hs = $$('#doc h1, #doc h2, #doc h3, #doc h4').filter(h => !h.closest('.delbody'));
+  let found = '';
+  const elBlk = el.closest ? el.closest('.blk') : null;
+  for (const h of hs) {
+    if (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING || h === el || (elBlk && h.closest('.blk') === elBlk)) {
+      found = h.dataset.plain || h.textContent.trim();
+    } else break;
+  }
+  return found;
+}
+
+function currentCodeHeading() {
+  const scheme = S.scheme;
+  if (!scheme || !S.path || !scheme.byPath) return '';
+  const node = scheme.byPath.get(S.path.toLowerCase());
+  return node && node.parentTitle ? node.parentTitle : '';
+}
+
+function quoteForBlock(blk) {
+  if (!blk) return '';
+  const code = blk.querySelector('.code pre code');
+  if (code) {
+    const ls = [...code.querySelectorAll('.ln')].filter(l => !l.classList.contains('del')).map(l => l.querySelector('.tx')?.textContent ?? '');
+    return ls.join('\n').trim().slice(0, 240);
+  }
+  const c = blk.cloneNode(true);
+  c.querySelectorAll('.note-btn, .note-cards, .badge, .code-h, .hchk, .fchk, button').forEach(x => x.remove());
+  return (c.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
+function enhanceMdNotes() {
+  for (const blk of $$('#doc .blk[data-i]')) {
+    const code = blk.querySelector('.code');
+    const btn = document.createElement('button');
+    btn.className = 'note-btn';
+    btn.dataset.noteBlk = '1';
+    btn.dataset.i = blk.dataset.i;
+    btn.textContent = '批注';
+    btn.title = '为本块添加批注';
+    if (code && code.querySelector('.code-h')) {
+      btn.classList.add('cbtn');
+      const sp = code.querySelector('.code-h .sp');
+      if (sp) sp.after(btn); else code.querySelector('.code-h').appendChild(btn);
+    } else {
+      blk.appendChild(btn);
+    }
+  }
+}
+
+function findBlockForNote(n) {
+  if (!n) return null;
+  if (n.blockIndex != null) {
+    const el = $(`#doc .blk[data-i="${Number(n.blockIndex)}"]`);
+    if (el) return el;
+  }
+  if (n.quote) {
+    const q = String(n.quote).replace(/\s+/g, ' ').slice(0, 24);
+    if (q) return $$('#doc .blk[data-i]').find(b => (b.textContent || '').replace(/\s+/g, ' ').includes(q)) || null;
+  }
+  return null;
+}
+
+function noteLocLabel(n) {
+  if (n.kind === 'code' || n.kind === 'md-code') {
+    let loc = n.kind === 'md-code' ? '代码块' : '代码';
+    if (n.startLine != null) loc += ` 行 ${n.startLine}${n.endLine != null && n.endLine !== n.startLine ? '-' + n.endLine : ''}`;
+    if (n.heading) loc += ` · ${n.heading}`;
+    return loc;
+  }
+  return (n.heading ? `章节：${n.heading}` : '段落') + (n.blockIndex != null ? ` · 块 #${n.blockIndex}` : '');
+}
+
+function noteCardHtml(n) {
+  return `<div class="note-card" data-note-id="${esc(n.id)}">
+    <div class="note-head"><span class="note-loc" title="${esc(noteLocLabel(n))}">${esc(noteLocLabel(n))}</span>
+      <span class="note-actions"><button class="mini" data-note-edit="${esc(n.id)}">编辑</button><button class="mini" data-note-del="${esc(n.id)}">删除</button></span></div>
+    ${n.quote ? `<div class="note-quote">${esc(n.quote)}</div>` : ''}
+    <div class="note-body">${esc(n.note || '')}</div>
+  </div>`;
+}
+
+function renderNotesForCurrentFile() {
+  $$('#doc .note-cards').forEach(el => el.remove());
+  if (!S.path) return;
+  const list = notesFor(S.path);
+  if (!list.length) return;
+  const mdView = S.isMd && S.mode !== 'diff';
+  if (mdView) {
+    const byBlk = new Map();
+    for (const n of list) {
+      if (n.kind !== 'md' && n.kind !== 'md-code') continue;
+      const blk = findBlockForNote(n);
+      if (!blk) continue;
+      if (!byBlk.has(blk)) byBlk.set(blk, []);
+      byBlk.get(blk).push(n);
+    }
+    for (const [blk, notes] of byBlk) {
+      const box = document.createElement('div');
+      box.className = 'note-cards';
+      box.innerHTML = notes.map(noteCardHtml).join('');
+      blk.after(box);
+    }
+  } else if (!S.isMd) {
+    const code = $('#doc .code');
+    if (!code) return;
+    const notes = list.filter(n => n.kind === 'code');
+    if (!notes.length) return;
+    const box = document.createElement('div');
+    box.className = 'note-cards code-notes';
+    box.innerHTML = notes.map(noteCardHtml).join('');
+    code.appendChild(box);
+  }
+}
+
+function updateNotesBadge() {
+  const b = $('#btnNotes');
+  if (b) b.textContent = `📝 ${allNotes().length} 条批注`;
+}
+
+function renderNoteDrawer() {
+  const box = $('#noteList');
+  if (!box) return;
+  const entries = allNotes();
+  if (!entries.length) { box.innerHTML = '<div class="muted">还没有批注</div>'; return; }
+  const groups = new Map();
+  for (const n of entries) {
+    const k = String(n.path || '').toLowerCase();
+    if (!groups.has(k)) groups.set(k, { path: n.path || '(未知文件)', notes: [] });
+    groups.get(k).notes.push(n);
+  }
+  let html = '';
+  for (const g of groups.values()) {
+    html += `<div class="nd-group"><div class="nd-path" title="${esc(g.path)}">${esc(g.path)}</div>${g.notes.map(noteCardHtml).join('')}</div>`;
+  }
+  box.innerHTML = html;
+}
+
+function renderAllNotesUI() {
+  updateNotesBadge();
+  renderNoteDrawer();
+  renderNotesForCurrentFile();
+}
+
+function buildNotesMarkdown() {
+  const entries = allNotes();
+  if (!entries.length) return '';
+  const lines = ['# 审查批注汇总', '', `> 共 ${entries.length} 条批注，请按下列文件和位置修改：`, ''];
+  const groups = new Map();
+  for (const n of entries) {
+    const k = String(n.path || '').toLowerCase();
+    if (!groups.has(k)) groups.set(k, { path: n.path || '', notes: [] });
+    groups.get(k).notes.push(n);
+  }
+  for (const g of groups.values()) {
+    lines.push(`## 文件：\`${g.path}\``, '');
+    for (const n of g.notes) {
+      lines.push(`### 位置：${noteLocLabel(n)}`, '');
+      if (n.quote) {
+        const fence = String(n.quote).includes('```') ? '````' : '```';
+        lines.push('原片段摘要：', '', fence, n.quote, fence, '');
+      }
+      lines.push('我的修改意见：', '', n.note || '', '');
+    }
+  }
+  return lines.join('\n');
+}
+
+async function copyNotesToAgent() {
+  const md = buildNotesMarkdown();
+  if (!md) return toast('还没有批注');
+  const ok = await copyText(md);
+  toast(ok ? `已复制 ${allNotes().length} 条批注，可直接发给 Agent` : '复制失败，请检查剪贴板权限');
+}
+
+let noteDraft = null;
+function openNoteModal(draft) {
+  noteDraft = { ...draft };
+  $('#noteModalTitle').textContent = draft.id ? '编辑批注' : '添加批注';
+  $('#noteModalQuote').textContent = draft.quote ? `原片段：${draft.quote}` : '';
+  $('#noteInput').value = draft.note || '';
+  $('#noteModal').hidden = false;
+  setTimeout(() => { try { $('#noteInput').focus(); } catch { } }, 0);
+}
+function closeNoteModal() {
+  $('#noteModal').hidden = true;
+  noteDraft = null;
+}
+function openBlockNote(blk) {
+  if (!blk || !S.path) return;
+  openNoteModal({
+    path: S.path, kind: 'md', blockIndex: blk.dataset.i != null ? Number(blk.dataset.i) : null,
+    heading: currentHeadingFor(blk), quote: quoteForBlock(blk), note: '', startLine: null, endLine: null,
+  });
+}
+function openSelectionNote() {
+  const sel = S.lineSel;
+  if (!sel || !S.path) return toast('请先点击行号选择行区间');
+  const lines = codeSelectableLines(sel.block);
+  const picked = lines.slice(sel.start, sel.end + 1);
+  const quote = picked.map(l => l.querySelector('.tx')?.textContent ?? '').join('\n');
+  const nos = picked.map(lineNoOf).filter(n => n != null);
+  const startLine = nos.length ? nos[0] : null;
+  const endLine = nos.length ? nos[nos.length - 1] : startLine;
+  const mdView = S.isMd && S.mode !== 'diff';
+  if (mdView) {
+    const blk = sel.block.closest('.blk[data-i]');
+    openNoteModal({
+      path: S.path, kind: 'md-code', blockIndex: blk ? Number(blk.dataset.i) : null,
+      heading: currentHeadingFor(sel.block), quote, startLine, endLine, note: '',
+    });
+  } else {
+    openNoteModal({
+      path: S.path, kind: 'code', heading: currentCodeHeading(), quote, startLine, endLine, note: '',
+    });
+  }
+}
+function saveNoteFromModal() {
+  if (!noteDraft) return;
+  const text = $('#noteInput').value.trim();
+  if (!text) { toast('请填写批注内容'); try { $('#noteInput').focus(); } catch { } return; }
+  if (noteDraft.id) updateNoteById(noteDraft.id, text);
+  else addNote({ ...noteDraft, note: text });
+  closeNoteModal();
+  renderAllNotesUI();
+  toast('批注已保存');
+}
+function startEditNote(id) {
+  const f = findNoteById(id);
+  if (!f) return;
+  openNoteModal({ ...f.note, note: f.note.note || '' });
+}
+
+// ---------- P5：轻量代码结构大纲 ----------
+function extractCodeOutline(text, ext) {
+  const extL = String(ext || '').toLowerCase();
+  const supported = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.java', '.py', '.sql', '.txt']);
+  if (!supported.has(extL)) return [];
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  const seen = new Set();
+  const add = (line, name, kind) => {
+    const key = line + ':' + kind + ':' + name;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ line, name, kind });
+  };
+  const jsLike = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.txt'].includes(extL);
+  const javaLike = extL === '.java' || extL === '.txt';
+  const control = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'function', 'else', 'do', 'try', 'with', 'new', 'typeof', 'delete', 'throw', 'case', 'default', 'class']);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const s = raw.trim();
+    const no = i + 1;
+    if (!s) continue;
+    let m = null;
+    const cmp = /(?:^|[\s/(*.])((?:[A-Za-z_$][\w$]*)?cmpId[\w$]*)/i.exec(s);
+    if (cmp && (/function\s+cmpId/i.test(s) || /^\s*(?:\/\/|\/\*|\*)/.test(raw) || /^\s*cmpId/i.test(s) || /\bcmpId[\w$]*\s*[=:]/.test(s))) {
+      add(no, cmp[1], 'event');
+      continue;
+    }
+    if (jsLike && (m = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/.exec(s))) { add(no, m[1] + '()', 'fn'); continue; }
+    if (jsLike && (m = /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(s))) { add(no, m[1], 'class'); continue; }
+    if (jsLike && (m = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.exec(s))) { add(no, m[1] + '()', 'fn'); continue; }
+    if (jsLike && (m = /^\s*(?:static\s+)?(?:async\s+)?(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*\{/.exec(s))) {
+      if (!control.has(m[1])) { add(no, m[1] + '()', 'fn'); continue; }
+    }
+    if (javaLike && (m = /^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|default)\s+)*(?:class|interface|enum)\s+([A-Za-z_$][\w$]*)/.exec(s))) { add(no, m[1], 'class'); continue; }
+    if (javaLike && (m = /^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|default)\s+)*([A-Za-z_$][\w$<>\[\],.?]+)\s+([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{?\s*$/.exec(s))) {
+      if (!control.has(m[2]) && !control.has(m[1])) { add(no, m[2] + '()', 'fn'); continue; }
+    }
+    if (javaLike && (m = /^\s*(?:public|private|protected)\s+([A-Z][\w$]*)\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{?\s*$/.exec(s))) { add(no, m[1] + '()', 'fn'); continue; }
+    if (extL === '.py' && (m = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(s))) { add(no, m[1] + '()', 'fn'); continue; }
+    if (extL === '.py' && (m = /^\s*class\s+([A-Za-z_]\w*)/.exec(s))) { add(no, m[1], 'class'); continue; }
+    if (extL === '.sql' && (m = /^\s*create\s+(?:or\s+replace\s+)?(?:function|procedure|view|trigger)\s+([\w.$#]+)/i.exec(s))) { add(no, m[1], 'sql'); continue; }
+    if (extL === '.sql' && (m = /^\s*(?:function|procedure)\s+([\w.$#]+)/i.exec(s))) { add(no, m[1], 'sql'); continue; }
+  }
+  return out.sort((a, b) => a.line - b.line);
+}
+
+function renderCodeOutlineHtml() {
+  if (!S.path || !S.shown || S.shown.path.toLowerCase() !== S.path.toLowerCase()) return '';
+  if (S.mode === 'diff') return '';
+  const ext = String(S.ext || '').toLowerCase();
+  const items = extractCodeOutline(S.shown.text, ext);
+  if (!items.length) return '';
+  let html = `<div class="code-outline-wrap"><div class="tree-hdr co-hdr"><span>⌘ 方法大纲</span><span class="tree-stat">${items.length} 项</span></div><div class="code-outline">`;
+  for (const it of items) {
+    const ic = it.kind === 'class' ? 'C' : it.kind === 'event' ? '⚡' : it.kind === 'sql' ? '§' : 'ƒ';
+    html += `<div class="co-row" data-co-line="${it.line}" title="第 ${it.line} 行"><span class="co-ln">${it.line}</span><span class="co-ic k-${it.kind}">${ic}</span><span class="co-name">${esc(it.name)}</span></div>`;
+  }
+  html += '</div></div>';
+  return html;
+}
+
+function jumpToCodeLine(line) {
+  const n = Number(line);
+  if (!Number.isFinite(n)) return;
+  const target = $$('#doc .ln').find(l => !l.classList.contains('del') && lineNoOf(l) === n);
+  if (!target) return toast(`未找到第 ${n} 行`);
+  $$('#doc .ln.focus').forEach(el => el.classList.remove('focus'));
+  target.classList.add('focus');
+  scrollEl(target, 'center');
+  toast(`已定位到第 ${n} 行`);
+}
+
+// ---------- P5：本地图片灯箱 ----------
+let lightboxScale = 1;
+function openLightbox(src, alt) {
+  if (!src) return;
+  const lb = $('#lightbox'), img = $('#lightboxImg');
+  if (!lb || !img) return;
+  img.src = src; img.alt = alt || '';
+  lightboxScale = 1; img.style.transform = 'scale(1)';
+  lb.hidden = false;
+}
+function closeLightbox() {
+  const lb = $('#lightbox'), img = $('#lightboxImg');
+  if (lb) lb.hidden = true;
+  if (img) img.removeAttribute('src');
+}
+function bindLightbox() {
+  const lb = $('#lightbox'), img = $('#lightboxImg');
+  if (!lb || !img) return;
+  lb.addEventListener('click', e => { e.preventDefault(); closeLightbox(); });
+  lb.addEventListener('wheel', e => {
+    e.preventDefault();
+    lightboxScale = Math.min(5, Math.max(0.3, lightboxScale * (e.deltaY < 0 ? 1.15 : 0.87)));
+    img.style.transform = `scale(${lightboxScale})`;
+  }, { passive: false });
 }
 
 // ---------- 方案大纲树（章节 + 外链子文件） ----------
@@ -812,6 +1404,7 @@ function renderSchemeOutline() {
   for (const f of scheme.orphans) html += renderFileRow(f, 0);
   for (const s of scheme.sections) html += renderSec(s);
   html += '</div>';
+  html += renderCodeOutlineHtml();
   toc.innerHTML = html;
 }
 
@@ -1033,6 +1626,7 @@ async function getText(p, v) {
 function resolveBase() {
   if (S.baseSel === 'prev') return Math.max(1, S.showV - 1);
   if (S.baseSel === 'ack') return Math.min(getAck(S.path) ?? S.showV, S.showV);
+  if (S.baseSel === 'saved') return null;
   return Math.min(Number(S.baseSel), S.showV);
 }
 
@@ -1070,14 +1664,29 @@ async function load() {
       S.showV = S.follow ? meta.latest : Math.min(S.showV || meta.latest, meta.latest);
       if (!S.versions.some(x => x.v === S.showV)) S.showV = meta.latest;
       const showText = await getText(S.path, S.showV);
-      let baseV = resolveBase();
-      if (!S.versions.some(x => x.v === baseV)) baseV = S.versions[0].v;
-      const baseText = await getText(S.path, baseV);
+      // 跨会话已阅基线：服务重启后只有 v1，但本地保存了上次点「已阅」时的文本快照
+      const snap = getAckSnap(meta.path);
+      const snapText = snap && typeof snap.text === 'string' && snap.text !== showText ? snap.text : null;
+      const hadSaved = S.baseSel === 'saved';
+      S.savedBase = snapText && (S.versions.length === 1 || hadSaved) ? snapText : null;
+      S.savedTime = S.savedBase && snap ? (snap.time || 0) : 0;
+      if (!S.savedBase && S.baseSel === 'saved') S.baseSel = 'ack';
+      if (S.autoSaved && S.savedBase && S.baseSel === 'ack') S.baseSel = 'saved';
+      S.autoSaved = false;
+      let baseV = null, baseText;
+      if (S.baseSel === 'saved' && S.savedBase != null) {
+        baseText = S.savedBase;
+      } else {
+        baseV = resolveBase();
+        if (!S.versions.some(x => x.v === baseV)) baseV = S.versions[0].v;
+        baseText = await getText(S.path, baseV);
+      }
       fillSelects(baseV);
       const r = S.mode === 'diff'
         ? renderDiff(baseText, showText)
         : (S.isMd ? renderPreview(baseText, showText) : renderCodeFile(meta, baseText, showText));
       S.shown = { path: S.path, text: showText };
+      renderNotesForCurrentFile();
       $('#chgCount').textContent = r.text;
       $('#chgCount').classList.toggle('has', r.n > 0);
       $('#fname').textContent = meta.name + (meta.missing ? '（文件已被删除）' : '');
@@ -1106,8 +1715,12 @@ function fillSelects(baseV) {
   const vs = [...S.versions].reverse();
   $('#selShow').innerHTML = vs.map(x => `<option value="${x.v}"${x.v === S.showV ? ' selected' : ''}>v${x.v}${x.v === S.latest ? ' 最新' : ''} · ${hhmmss(x.time)}${x.v > 1 ? ` (+${x.added} −${x.removed})` : ''}</option>`).join('');
   const ack = getAck(S.path);
+  const savedOpt = (S.savedBase != null || S.baseSel === 'saved')
+    ? `<option value="saved"${S.baseSel === 'saved' ? ' selected' : ''}>上次跨会话已阅${S.savedTime ? ' · ' + new Date(S.savedTime).toLocaleString() : ''}</option>`
+    : '';
   $('#selBase').innerHTML =
-    `<option value="ack"${S.baseSel === 'ack' ? ' selected' : ''}>上次已阅 v${Math.min(ack, S.showV)}</option>` +
+    `<option value="ack"${S.baseSel === 'ack' ? ' selected' : ''}>上次已阅 v${Math.min(ack ?? S.showV, S.showV)}</option>` +
+    savedOpt +
     `<option value="prev"${S.baseSel === 'prev' ? ' selected' : ''}>上一版 v${Math.max(1, S.showV - 1)}</option>` +
     S.versions.filter(x => x.v <= S.showV).map(x => `<option value="${x.v}"${String(S.baseSel) === String(x.v) ? ' selected' : ''}>v${x.v} · ${hhmmss(x.time)}</option>`).join('');
 }
@@ -1151,6 +1764,9 @@ function openFile(p, navOpts = {}) {
     S.trail = [];
   }
   S.path = p; S.follow = true; S.baseSel = 'ack'; S.shown = null; S.cur = -1;
+  S.savedBase = null; S.savedTime = 0; S.autoSaved = true; S.lineSel = null;
+  if (!$('#noteModal').hidden) closeNoteModal();
+  if (!$('#lightbox').hidden) closeLightbox();
   $('#btnDoneNext').disabled = true;
   S.pendingNav = (navOpts.hash || navOpts.lineStart != null || navOpts.scrollTop != null)
     ? { hash: navOpts.hash, lineStart: navOpts.lineStart, lineEnd: navOpts.lineEnd, scrollTop: navOpts.scrollTop }
@@ -1187,8 +1803,11 @@ function go(step) {
   $('#chgCount').textContent = $('#chgCount').textContent.replace(/^(\d+\/)?/, `${S.cur + 1}/`);
 }
 
-function ack() {
+async function ack() {
   if (!S.path) return;
+  let text = S.shown && S.shown.path.toLowerCase() === S.path.toLowerCase() ? S.shown.text : null;
+  try { if (text == null) text = await getText(S.path, S.showV); } catch { }
+  if (typeof text === 'string') saveAckSnap(S.path, text, S.showV);
   setAck(S.path, S.showV); S.baseSel = 'ack'; S.shown = null; load(); toast('已标记为已阅');
 }
 
@@ -1229,6 +1848,14 @@ async function init2() {
 }
 
 // ---------- 事件绑定 ----------
+function switchTab(name) {
+  $$('.tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === name));
+  $('#toc').hidden = name !== 'toc';
+  $('#files').hidden = name !== 'files';
+  $('#fileFilterWrap').hidden = name !== 'files';
+  if (name === 'files') refreshFiles();
+}
+
 function applyOpt() {
   document.documentElement.dataset.theme = opt.theme;
   $('#hl-light').disabled = opt.theme === 'dark';
@@ -1266,23 +1893,31 @@ $('#menu').addEventListener('click', async e => {
   $('#menu').hidden = true;
 });
 $('#pathInput').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.value.trim()) { openPath(e.target.value.trim().replace(/^"|"$/g, '')); e.target.value = ''; } });
-$$('.tabs button').forEach(b => b.onclick = () => {
-  $$('.tabs button').forEach(x => x.classList.toggle('on', x === b));
-  $('#toc').hidden = b.dataset.tab !== 'toc'; $('#files').hidden = b.dataset.tab !== 'files';
-  if (b.dataset.tab === 'files') refreshFiles();
+$$('.tabs button').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+$('#fileFilter').addEventListener('input', e => {
+  S.fileFilter = e.target.value || '';
+  renderFilesPane();
+});
+$('#fileFilter').addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation();
+    e.target.value = ''; S.fileFilter = ''; renderFilesPane();
+  }
 });
 $('#files').addEventListener('click', e => {
   const dirH = e.target.closest('.fdir-h');
   if (dirH) {
     const dir = dirH.closest('.fdir');
     const closed = dir.classList.toggle('closed');
-    if (dir.dataset.dir) S.dirState.set(dir.dataset.dir.toLowerCase(), closed ? 'closed' : 'open');
+    if (dir.dataset.dir && !String(S.fileFilter || '').trim()) S.dirState.set(dir.dataset.dir.toLowerCase(), closed ? 'closed' : 'open');
     return;
   }
   const a = e.target.closest('.file');
   if (a) openFile(a.dataset.path);
 });
 $('#toc').addEventListener('click', e => {
+  const co = e.target.closest('[data-co-line]');
+  if (co) { e.preventDefault(); jumpToCodeLine(co.dataset.coLine); return; }
   const secChk = e.target.closest('[data-sec-toggle]');
   if (secChk) { e.preventDefault(); e.stopPropagation(); toggleSchemeSection(secChk.dataset.skey); return; }
   const subChk = e.target.closest('[data-sub-toggle]');
@@ -1302,14 +1937,57 @@ $('#fpath').addEventListener('click', e => {
     if (t) openFile(t.path, { hash: t.sectionHash, setTrail: S.trail.slice(0, idx) });
   } else if (b.dataset.dir) {
     openPath(b.dataset.dir);
-    $$('.tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === 'files'));
-    $('#toc').hidden = true; $('#files').hidden = false;
+    switchTab('files');
   }
 });
 $('#main').addEventListener('scroll', () => { cancelAnimationFrame(spy._r); spy._r = requestAnimationFrame(spy); });
 
 $('#doc').addEventListener('click', async e => {
   const t = e.target;
+  const img = t.closest('#doc img');
+  if (img) { e.preventDefault(); openLightbox(img.src, img.alt); return; }
+  const noteBlkBtn = t.closest('.note-btn[data-note-blk]');
+  if (noteBlkBtn) {
+    e.preventDefault();
+    const blk = noteBlkBtn.closest('.blk[data-i]');
+    if (blk) openBlockNote(blk);
+    return;
+  }
+  const noteEdit = t.closest('[data-note-edit]');
+  if (noteEdit) { e.preventDefault(); startEditNote(noteEdit.dataset.noteEdit); return; }
+  const noteDel = t.closest('[data-note-del]');
+  if (noteDel) { e.preventDefault(); deleteNoteById(noteDel.dataset.noteDel); return; }
+  const addSel = t.closest('.add-note-sel');
+  if (addSel) { e.preventDefault(); openSelectionNote(); return; }
+  const lineNoEl = t.closest('.code .ln > .no');
+  if (lineNoEl) { handleLineNoClick(lineNoEl, e); return; }
+  const copySel = t.closest('.copy-sel');
+  if (copySel) {
+    e.preventDefault();
+    const block = copySel.closest('.code');
+    if (S.lineSel && S.lineSel.block === block) {
+      const txt = selectedLinesText(S.lineSel);
+      const ok = await copyText(txt);
+      copySel.textContent = ok ? `已复制 ${S.lineSel.count} 行 ✓` : '复制失败';
+      toast(ok ? `已复制选中 ${S.lineSel.count} 行` : '复制失败，请检查剪贴板权限');
+      setTimeout(() => {
+        if (S.lineSel && S.lineSel.block === block) copySel.textContent = `复制选中 ${S.lineSel.count} 行`;
+        else { copySel.hidden = true; copySel.textContent = '复制选中 0 行'; }
+      }, 1400);
+    }
+    return;
+  }
+  const diffCopy = t.closest('[data-diff-copy]');
+  if (diffCopy) {
+    e.preventDefault();
+    const kind = diffCopy.dataset.diffCopy;
+    let txt = '';
+    if (kind === 'all') txt = diffNewTextAll();
+    else if (kind === 'hunk') txt = diffNewTextForHunk(diffFilesStore[Number(diffCopy.dataset.fi)]?.hunks[Number(diffCopy.dataset.hi)] || { lines: [] });
+    const ok = await copyText(txt);
+    toast(ok ? (kind === 'all' ? '已复制改后代码（去 + / 删 -）' : '已复制本 hunk 改后代码') : '复制失败，请检查剪贴板权限');
+    return;
+  }
   const secChk = t.closest('.hchk[data-sec-toggle]');
   if (secChk) { e.preventDefault(); e.stopPropagation(); toggleSchemeSection(secChk.dataset.skey); return; }
   const link = t.closest('a[href]');
@@ -1346,8 +2024,7 @@ $('#doc').addEventListener('click', async e => {
         }
       } else if (r.kind === 'dir') {
         openPath(r.path);
-        $$('.tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === 'files'));
-        $('#toc').hidden = true; $('#files').hidden = false;
+        switchTab('files');
       } else if (r.kind === 'external') {
         await api(`/api/openExternal?path=${enc(r.path)}`);
         toast('已用系统默认程序打开：' + r.path.split(/[\\/]/).pop());
@@ -1387,6 +2064,20 @@ $('#doc').addEventListener('click', async e => {
 document.addEventListener('keydown', e => {
   if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); goBack(); return; }
   if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); markDoneAndNext(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+    e.preventDefault();
+    if (!opt.side) { opt.side = true; saveOpt(); applyOpt(); }
+    switchTab('files');
+    const f = $('#fileFilter');
+    if (f) { f.focus(); try { f.select(); } catch { } }
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (!$('#lightbox').hidden) { closeLightbox(); return; }
+    if (!$('#noteModal').hidden) { closeNoteModal(); return; }
+    if (!$('#noteDrawer').hidden) { $('#noteDrawer').hidden = true; return; }
+    if (S.lineSel) { clearLineSelection(); return; }
+  }
   if (e.target.matches('input,select,textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.shiftKey && e.key === 'Enter') { e.preventDefault(); markDoneAndNext(); return; }
   const k = e.key.toLowerCase();
@@ -1397,5 +2088,31 @@ document.addEventListener('keydown', e => {
   else if (k === 'b') $('#btnSide').click();
 });
 
+$('#btnNotes').onclick = () => {
+  const d = $('#noteDrawer');
+  d.hidden = !d.hidden;
+  if (!d.hidden) renderNoteDrawer();
+};
+$('#noteDrawerClose').onclick = () => { $('#noteDrawer').hidden = true; };
+$('#btnCopyNotes').onclick = copyNotesToAgent;
+$('#btnClearNotes').onclick = () => {
+  for (const k of Object.keys(notesMap)) delete notesMap[k];
+  saveNotes();
+  renderAllNotesUI();
+  toast('已清空批注');
+};
+$('#noteSave').onclick = saveNoteFromModal;
+$('#noteCancel').onclick = closeNoteModal;
+$('#noteModal').addEventListener('click', e => { if (e.target.id === 'noteModal') closeNoteModal(); });
+$('#noteInput').addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveNoteFromModal(); } });
+$('#noteList').addEventListener('click', e => {
+  const ed = e.target.closest('[data-note-edit]');
+  if (ed) { startEditNote(ed.dataset.noteEdit); return; }
+  const dl = e.target.closest('[data-note-del]');
+  if (dl) { deleteNoteById(dl.dataset.noteDel); return; }
+});
+bindLightbox();
+updateNotesBadge();
+renderNoteDrawer();
 applyOpt();
 connect();

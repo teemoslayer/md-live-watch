@@ -28,6 +28,7 @@
     <button id="btnNext" class="ib" title="下一处改动 (J)">↓</button>
     <button id="btnAck" title="把当前版本标记为已阅，清除高亮 (A)">✓ 已阅</button>
     <button id="btnDoneNext" title="把当前章节或子文件标为已落地，并按当前方案大纲树顺序跳到下一个未落地项 (Alt+→ / Shift+Enter)">✓ 落地 → 下一项</button>
+    <button id="btnNotes" title="查看/导出审查批注">📝 0 条批注</button>
   </div>
   <div class="grp">
     <button id="btnMode" title="切换 预览 / 红绿Diff (D)">Diff</button>
@@ -58,6 +59,9 @@
     <button data-tab="toc" class="on">大纲</button>
     <button data-tab="files">文件 <span id="filesBadge"></span></button>
   </div>
+  <div id="fileFilterWrap" hidden>
+    <input id="fileFilter" placeholder="过滤文件名（Ctrl+P）" autocomplete="off">
+  </div>
   <nav id="toc" class="pane"></nav>
   <div id="files" class="pane" hidden></div>
 </aside>
@@ -65,6 +69,30 @@
 <main id="main">
   <article id="doc"></article>
 </main>
+<div id="noteDrawer" hidden>
+  <div class="nd-head"><b>审查批注</b><button id="noteDrawerClose" class="ib" title="关闭">×</button></div>
+  <div class="nd-actions">
+    <button id="btnCopyNotes" class="primary">复制批注发给 Agent</button>
+    <button id="btnClearNotes">清空已发送批注</button>
+  </div>
+  <div id="noteList"></div>
+</div>
+<div id="noteModal" hidden>
+  <div class="note-modal-card">
+    <div class="note-modal-title" id="noteModalTitle">添加批注</div>
+    <div class="note-modal-quote" id="noteModalQuote"></div>
+    <textarea id="noteInput" rows="4" placeholder="写下修改意见…"></textarea>
+    <div class="note-modal-actions">
+      <button id="noteCancel">取消</button>
+      <button id="noteSave" class="primary">保存批注</button>
+    </div>
+  </div>
+</div>
+<div id="lightbox" hidden>
+  <button id="lightboxClose" title="关闭 (Esc)">×</button>
+  <img id="lightboxImg" alt="">
+  <div id="lightboxHint">滚轮缩放 · 点击任意处或按 Esc 关闭</div>
+</div>
 <div id="toast"></div>
 
 <script src="vendor/marked.min.js"></script>
