@@ -14,6 +14,7 @@
 | `mdwatch.vbs` | 无黑窗启动器，读取同目录 `node.path` 拉起 `server.js` |
 | `install.ps1` / `install.bat` / `uninstall.bat` | 写入 `node.path` 并在 `HKCU` 注册右键菜单、「打开方式」与桌面快捷方式 |
 | `demo/simulate-agent.js` | 模拟 Agent 连续 3 轮改稿的测试脚本 |
+| `PLAN.md` | 后续体验优化迭代计划（P1~P5，含改动范围与验收标准） |
 
 ## 关键接口（`server.js`）
 
