@@ -1,5 +1,8 @@
 .port
 node.path
 demo/需求示例-改动方案.md
+runtime/
+dist/
+*.zip
 .DS_Store
 Thumbs.db

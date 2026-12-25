@@ -26,9 +26,13 @@ function Remove-All {
 
 if ($Uninstall) { Remove-All; Write-Host "已卸载右键菜单、打开方式与桌面快捷方式。"; return }
 
-# 1) 记录 node 路径（右键调用时不依赖 PATH）
-$node = (Get-Command node -ErrorAction SilentlyContinue).Source
-if (-not $node) { throw '找不到 node.exe，请先安装 Node.js 或把 node 加入 PATH' }
+# 1) 记录 node 路径（优先使用便携版自带 runtime\node.exe，右键调用时不依赖 PATH）
+$bundled = @(
+  (Join-Path $dir 'runtime\node.exe'),
+  (Join-Path $dir 'node.exe')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$node = if ($bundled) { $bundled } else { (Get-Command node -ErrorAction SilentlyContinue).Source }
+if (-not $node) { throw '找不到 node.exe，请先安装 Node.js 或使用包含 runtime\node.exe 的便携版' }
 [IO.File]::WriteAllText((Join-Path $dir 'node.path'), $node)
 
 $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
